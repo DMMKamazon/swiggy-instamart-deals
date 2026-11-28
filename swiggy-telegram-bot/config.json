@@ -1,7 +1,39 @@
 {
+  "stores": [
+    {
+      "name": "Home (Pod 1)",
+      "sid": "1404584",
+      "pid": "1404584",
+      "secid": ""
+    },
+    {
+      "name": "Arjunnagar (Pod 2)",
+      "sid": "1398755",
+      "pid": "1398755",
+      "secid": ""
+    },
+    {
+      "name": "Dwarka (Pod 3)",
+      "sid": "1383383",
+      "pid": "1383383",
+      "secid": ""
+    },
+    {
+      "name": "Hauzkhasm (Pod 4)",
+      "sid": "406774",
+      "pid": "406774",
+      "secid": ""
+    },
+    {
+      "name": "Badarpur (Pod 5)",
+      "sid": "1402248",
+      "pid": "1402248",
+      "secid": ""
+    }
+  ],
   "store": {
-    "sid": "",
-    "pid": "",
+    "sid": "1404584",
+    "pid": "1404584",
     "secid": ""
   },
   "minDiscount": 70,
