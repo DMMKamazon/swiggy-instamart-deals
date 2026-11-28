@@ -8,12 +8,6 @@ function escapeHtml(text) {
     .replace(/"/g, '&quot;');
 }
 
-/**
- * Compact deal format:
- * Product Name
- * MRP: ₹X | Price: ₹Y | Z% OFF
- * Click here (direct search link)
- */
 function formatCompactItem(deal, index = null) {
   const directUrl = deal.itemLink || deal.searchLink || `https://www.swiggy.com/instamart/search?custom_back=true&query=${encodeURIComponent(deal.name)}`;
   const safeUrl = directUrl.replace(/"/g, '%22');
@@ -45,18 +39,15 @@ async function sendDealAlert(bot, chatId, deal) {
   }
 }
 
-/**
- * Clubs deals together into consolidated messages (one message per worker),
- * chunking only if character length exceeds Telegram's 4096 character limit.
- */
 async function sendBatchAlerts(bot, chatId, deals, options = {}) {
   if (!deals || !deals.length) return;
   console.log(`[Notifier] Sending ${deals.length} deals in consolidated message(s) to chat ${chatId}…`);
 
+  const storeTag = options.storeName ? `📍 ${escapeHtml(options.storeName)} • ` : '';
   const timeTag = options.timeString ? ` • ${options.timeString}` : '';
   const headerTag = options.workerInfo
-    ? `<b>[${options.workerInfo} • ${deals.length} Found${timeTag}]</b>\n\n`
-    : `<b>[Instamart Deals • ${deals.length} Found${timeTag}]</b>\n\n`;
+    ? `<b>[${storeTag}${options.workerInfo} • ${deals.length} Found${timeTag}]</b>\n\n`
+    : `<b>[${storeTag}Instamart Deals • ${deals.length} Found${timeTag}]</b>\n\n`;
 
   const messages = [];
   let currentMsg = headerTag;
@@ -64,7 +55,6 @@ async function sendBatchAlerts(bot, chatId, deals, options = {}) {
   for (let i = 0; i < deals.length; i++) {
     const itemText = formatCompactItem(deals[i], i + 1) + '\n\n';
 
-    // Leave a safe margin below Telegram's 4096 character limit
     if ((currentMsg + itemText).length > 3800) {
       messages.push(currentMsg.trim());
       currentMsg = itemText;
