@@ -81,16 +81,16 @@ function normalizeProductName(name) {
   if (!name) return '';
   let str = name.trim().toLowerCase();
 
-  // 1. Remove parenthetical descriptions, e.g. (XL, Sky Blue), (Pack of 2), (Freshly made), (Red or Green, ...)
+  // 1. Remove parenthetical descriptions
   str = str.replace(/\([^)]*\)/g, ' ');
 
-  // 2. Remove shoe size suffixes like "- 5 uk", "- uk 7", ", 8 uk", "uk 10", "5 uk", "- 6 uk", "uk 6"
+  // 2. Remove shoe size suffixes
   str = str.replace(/[-\s,]+(?:uk\s*\d+|\d+\s*uk)\b/gi, ' ');
 
-  // 3. Remove standalone clothing size tags like "- xl", "- l", "size m", "xl", "xxl", "xxxl"
+  // 3. Remove standalone clothing size tags
   str = str.replace(/[-\s,]+(?:xs|s|m|l|xl|xxl|xxxl)\b/gi, ' ');
 
-  // 4. Remove wattage and piece count suffixes e.g. "9w,65k,1piece", "12w,65k,1 piece", "12 w"
+  // 4. Remove wattage and piece count suffixes
   str = str.replace(/\b\d+\s*w\b/gi, ' ');
   str = str.replace(/\b\d+\s*piece(?:s)?\b/gi, ' ');
   str = str.replace(/\b\d+k\b/gi, ' ');
@@ -136,12 +136,10 @@ function isStaticCooldownCandidate(item) {
   const brand = (item.brand || '').toLowerCase();
   const text = `${brand} ${name} ${sub} ${cat}`;
 
-  // 1. Decor items in Home & Kitchen or anywhere
   if (sub.includes('decor') || name.includes('decor') || name.includes('string light') || name.includes('fairy light') || name.includes('diya') || name.includes('candle') || name.includes('lamp') || name.includes('curtain light')) {
     return true;
   }
 
-  // 2. Electronics: Cables, Chargers, Batteries, Extensions, Lights
   if (sub.includes('cable') || sub.includes('charger') || sub.includes('battery') || sub.includes('light') || sub.includes('bulb')) {
     return true;
   }
@@ -149,19 +147,14 @@ function isStaticCooldownCandidate(item) {
     return true;
   }
 
-  // 3. Smartwatches
   if (sub.includes('smartwatch') || name.includes('smartwatch') || name.includes('smart watch')) {
     return true;
   }
 
-  // 4. Inflated-MRP & Chronic High-Discount Brands:
-  // Electronics/Audio: Dubstep, Hammer, boAt, Noise, Boult, Fire-Boltt, Nu Republic, Portronics, Tizum, truke, Tecsox, Bersache
-  // Fashion Jewelry, Gifting & Decor: NVR, You Bella, Palmonas, Meenaz, Zeneme, Tied Ribbons, Desidiya, Rudraksh, BSB Home, Yellow Chimes, Shining Diva, Sukkhi, Voylla, Zaveri Pearls, GIVA
   if (/\b(dubstep|hammer|boat|bo-at|noise|goboult|boult|fire-boltt|fireboltt|nu republic|portronics|tizum|truke|tecsox|bersache|nvr|you bella|youbella|palmonas|meenaz|zeneme|tied ribbons|tiedribbons|desidiya|desi diya|rudraksh|bsb home|bsbhome|yellow chimes|shining diva|sukkhi|voylla|zaveri pearls|giva)\b/i.test(text)) {
     return true;
   }
 
-  // 5. Artificial / Fashion Jewelry & Rakhis
   if (
     sub.includes('necklace') || sub.includes('bracelet') || sub.includes('bangle') ||
     sub.includes('earring') || sub.includes('jewel') || sub.includes('anklet') ||
@@ -172,7 +165,6 @@ function isStaticCooldownCandidate(item) {
     return true;
   }
 
-  // 6. Footwear & Slippers
   if (sub.includes('footwear') || name.includes('slipper') || name.includes('clog') || name.includes('slides') || name.includes('sandals')) {
     return true;
   }
@@ -180,14 +172,6 @@ function isStaticCooldownCandidate(item) {
   return false;
 }
 
-/**
- * Checks if an item matches any brand in the brandThresholds configuration.
- * Evaluates both item.brand and item.name using regex word boundary matching.
- *
- * @param {Object} item - Product item { name, brand, ... }
- * @param {Object} brandThresholds - Map of brand name to required min discount percentage
- * @returns {{ brand: string, threshold: number } | null}
- */
 function getBrandThresholdMatch(item, brandThresholds = {}) {
   if (!brandThresholds || typeof brandThresholds !== 'object') return null;
 
@@ -198,7 +182,6 @@ function getBrandThresholdMatch(item, brandThresholds = {}) {
   const catLower = (item.category || '').toLowerCase();
   const subCatLower = (item.subCategory || '').toLowerCase();
 
-  // Sort keys by length descending so more specific names (e.g. 'MEENAZ Resam') match first
   const sortedEntries = Object.entries(brandThresholds).sort((a, b) => b[0].length - a[0].length);
 
   for (const [brandKey, minDisc] of sortedEntries) {
@@ -208,7 +191,6 @@ function getBrandThresholdMatch(item, brandThresholds = {}) {
     const keyLower = brandKey.toLowerCase().trim();
     if (!keyLower) continue;
 
-    // Guard: Capsicum (Brand, NOT the vegetable like Green Capsicum / Shimla Mirch)
     if (keyLower === 'capsicum') {
       const isVegetableCat = catLower.includes('vegetable') || catLower.includes('produce') ||
                              subCatLower.includes('vegetable') || subCatLower.includes('produce') ||
@@ -216,61 +198,41 @@ function getBrandThresholdMatch(item, brandThresholds = {}) {
       const isVegName = /\b(?:green|red|yellow)\s+capsicum\b/i.test(nameLower) ||
                         /\bcapsicum\s*[-–(]?\s*(?:green|red|yellow|shimla)\b/i.test(nameLower) ||
                         /\bshimla\s*mirch\b/i.test(nameLower);
-      if (isVegetableCat || isVegName) {
-        continue; // Skip Capsicum brand rule for actual fresh vegetables
-      }
+      if (isVegetableCat || isVegName) continue;
     }
 
-    // Guard: ANT (Brand, NOT pest control like ant killer / ant chalk / roach spray)
     if (keyLower === 'ant') {
       const isPestControl = /\b(pest|insect|cockroach|roach|mosquito|bug|termite|lizard|rat|rodent)\b/i.test(nameLower) ||
                             /\bant\s*(?:&|\band\b)?\s*.*?(killer|repellent|spray|chalk|bait|trap|powder)\b/i.test(nameLower) ||
                             catLower.includes('pest');
-      if (isPestControl) {
-        continue; // Skip ANT brand rule for household insecticides
-      }
+      if (isPestControl) continue;
       const isBrandAnt = brandLower === 'ant' || brandLower.startsWith('ant ');
       const isAntName = /\bant\b/i.test(nameLower);
-      if (!isBrandAnt && !isAntName) {
-        continue;
-      }
+      if (!isBrandAnt && !isAntName) continue;
     }
 
-    // Guard: Noise (Brand, NOT audio feature like 'active noise cancellation' or 'noisemakers')
     if (keyLower === 'noise') {
       const isNoiseFeature = /\b(active\s+noise|noise\s+(?:cancellation|cancelling|reduction|isolation|maker|makers))\b/i.test(nameLower);
-      if (isNoiseFeature && brandLower !== 'noise') {
-        continue;
-      }
+      if (isNoiseFeature && brandLower !== 'noise') continue;
     }
 
-    // Guard: Plush (Hygiene / personal care brand, NOT plush toy / plush cushion / plush fabric)
     if (keyLower === 'plush') {
       const isPlushFabricOrToy = /\b(toy|toys|teddy|bear|cushion|cushions|pillow|pillows|blanket|blankets|throw|carpet|rug|slippers|velvet|fleece|plushie|plushies)\b/i.test(nameLower);
-      if (isPlushFabricOrToy && brandLower !== 'plush') {
-        continue;
-      }
+      if (isPlushFabricOrToy && brandLower !== 'plush') continue;
     }
 
-    // Guard: Dual-category Lighting + Appliance brands (Philips, Bajaj, Syska, Havells, Wipro)
-    // Only apply 80% threshold if product is a bulb/batten/lighting/string light.
-    // If appliance (Mixer, Iron, Trimmer, OTG, Kettle, etc.), keep standard worker threshold.
     if (['philips', 'bajaj', 'syska', 'havells', 'wipro'].includes(keyLower)) {
       const isLighting = /\b(bulb|bulbs|batten|battens|tubelight|tube\s*light|b22|e27|e14|cfl|night\s*lamp|led\s*light|spot\s*light|downlight|string\s*light|fairy\s*light|strip\s*light|rope\s*light)\b/i.test(nameLower) ||
                          /\b\d+\s*w\s+(?:round\s+)?(?:led\s+)?bulb\b/i.test(nameLower);
-      if (!isLighting) {
-        continue; // Do NOT apply 80% brand threshold to appliances (Mixer, Iron, Trimmer, OTG, etc.)
-      }
+      if (!isLighting) continue;
     }
 
-    // 1. Direct match on item.brand (if present and not generic instamart/swiggy)
     if (brandLower && brandLower !== 'instamart' && brandLower !== 'swiggy') {
       if (brandLower === keyLower || brandLower.includes(keyLower) || keyLower.includes(brandLower)) {
         return { brand: brandKey, threshold };
       }
     }
 
-    // 2. Safe regex word boundary matching on item.name and item.brand
     let patternStr = keyLower
       .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       .replace(/\\@/g, '[\\s@]+')
@@ -287,13 +249,6 @@ function getBrandThresholdMatch(item, brandThresholds = {}) {
   return null;
 }
 
-/**
- * Checks if an item matches any brand in brandMaxPrices (e.g. NVR max price ₹10).
- *
- * @param {Object} item - Product item { name, brand, ... }
- * @param {Object} brandMaxPrices - Map of brand name to max price limit
- * @returns {{ brand: string, maxPrice: number } | null}
- */
 function getBrandMaxPriceMatch(item, brandMaxPrices = {}) {
   if (!brandMaxPrices || typeof brandMaxPrices !== 'object') return null;
 
@@ -309,14 +264,12 @@ function getBrandMaxPriceMatch(item, brandMaxPrices = {}) {
     const keyLower = brandKey.toLowerCase().trim();
     if (!keyLower) continue;
 
-    // 1. Direct match on item.brand
     if (brandLower && brandLower !== 'instamart' && brandLower !== 'swiggy') {
       if (brandLower === keyLower || brandLower.includes(keyLower) || keyLower.includes(brandLower)) {
         return { brand: brandKey, maxPrice };
       }
     }
 
-    // 2. Safe regex word boundary matching on item.name and item.brand
     let patternStr = keyLower
       .replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
       .replace(/\\@/g, '[\\s@]+')
@@ -333,33 +286,16 @@ function getBrandMaxPriceMatch(item, brandMaxPrices = {}) {
   return null;
 }
 
-/**
- * Evaluates a list of fetched items against the minimum discount threshold.
- * 
- * Deal Suppression Logic:
- * 1. Cycle Start (Morning Reset / Weekly Reset):
- *    - Daily items: At 10:00 AM IST (the first run of the day), or when calendar date changes,
- *      deals meeting threshold are alerted to present the day's deals catalog (DAILY_DROP / NEW_DEAL).
- *    - Weekly items (e.g. Electronics / Lifestyle): On weeklyResetDay (Monday) at cycle rollover,
- *      weekly deals refresh (WEEKLY_REFRESH / NEW_DEAL).
- * 2. Subsequent runs (Intra-day 11 AM to 10 PM IST):
- *    - Once an item is alerted during the cycle, it is SUPPRESSED as long as its discount stays the SAME.
- *    - An item is re-alerted on the SAME day ONLY if:
- *        a) It is a NEW deal (never seen before in this cycle), OR
- *        b) Its DISCOUNT PERCENTAGE HAS CHANGED (e.g. 70% -> 80% or 80% -> 75%) while still meeting threshold.
- *    - If an item goes out of stock or dips out of discount and returns later at the SAME discount,
- *      it is NOT re-alerted (suppresses redundant come-and-go spam).
- * 3. 30-Day Static Price Cooldown:
- *    - Decor items, Cables, Smartwatches, Fashion Jewelry, and inflated-MRP brands
- *      (NVR, You Bella, Palmonas, Meenaz, Tied Ribbons, Desidiya, Rudraksh, boAt, Noise, Hammer, etc.)
- *      are suppressed for 30 days if their price does not drop below their last alerted price.
- */
 function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', options = {}) {
   const cache = loadCache(campaignKey);
   const alertList = [];
   const refreshCycle = options.refreshCycle || 'daily';
   const resetDay = options.weeklyResetDay !== undefined ? options.weeklyResetDay : 1;
   const weeklyCategories = options.weeklyCategories || [];
+  const storeId = options.storeId ? String(options.storeId).trim() : '';
+  const storeName = options.storeName || '';
+  const storePrefix = storeId ? `${storeId}::` : '';
+
   const { dateStr, hour, runId, cycleId, dailyCycleId, weeklyCycleId, now } = getIstContext(
     options.overrideDate,
     options.overrideHour,
@@ -367,22 +303,29 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     resetDay
   );
 
-  // Daily cycle first run: date change or morning kickoff run (09:00 AM or 10:00 AM IST)
-  const isDailyFirstRun = (cache.lastDailyCycleId !== dailyCycleId)
-    || (!cache.lastDailyCycleId && cache.lastDate !== dateStr)
-    || ((hour === 9 || hour === 10) && (cache.lastRunHour === null || cache.lastRunHour < 9));
+  // Track cycle rollovers per store so Store 2 doesn't lose its morning reset after Store 1 runs
+  const storeCycleKey = storeId || 'default';
+  cache.storeCycles = cache.storeCycles || {};
+  const sCycle = cache.storeCycles[storeCycleKey] || {
+    lastDate: cache.lastDate,
+    lastRunHour: cache.lastRunHour,
+    lastCycleId: cache.lastCycleId,
+    lastDailyCycleId: cache.lastDailyCycleId,
+    lastWeeklyCycleId: cache.lastWeeklyCycleId
+  };
 
-  // Weekly cycle first run: weekly cycle ID rollover on resetDay
-  const isWeeklyFirstRun = (cache.lastWeeklyCycleId !== weeklyCycleId)
-    || (!cache.lastWeeklyCycleId && cache.lastCycleId !== cycleId && refreshCycle === 'weekly');
+  const isDailyFirstRun = (sCycle.lastDailyCycleId !== dailyCycleId)
+    || (!sCycle.lastDailyCycleId && sCycle.lastDate !== dateStr)
+    || ((hour === 9 || hour === 10) && (sCycle.lastRunHour === null || sCycle.lastRunHour < 9));
 
-  const lastRunId = cache.lastRunId;
+  const isWeeklyFirstRun = (sCycle.lastWeeklyCycleId !== weeklyCycleId)
+    || (!sCycle.lastWeeklyCycleId && sCycle.lastCycleId !== cycleId && refreshCycle === 'weekly');
+
   const seenInCurrentRun = new Map();
   let totalMetCriteria = 0;
   let discardedByBrandThreshold = 0;
   let discardedByBrandPriceCap = 0;
 
-  // Resolve Brand Thresholds (options > env > config)
   let envBrandDiscounts = {};
   if (process.env.BRAND_MIN_DISCOUNTS) {
     try {
@@ -422,34 +365,28 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
       threshold = minDiscount;
     }
 
-    // Layer 1: Worker / General Minimum Discount Threshold
-    if (item.discount < threshold) {
-      continue;
-    }
+    if (item.discount < threshold) continue;
 
-    // Layer 2: Brand-Specific Second Layer Threshold
     const brandMatch = getBrandThresholdMatch(item, brandThresholds);
     if (brandMatch && item.discount < brandMatch.threshold) {
       discardedByBrandThreshold++;
-      continue; // Discard: passes worker threshold, but fails specific brand threshold
+      continue;
     }
 
-    // Layer 3: Brand-Specific Price Cap (e.g. NVR must be <= ₹10)
     const brandPriceCapMatch = getBrandMaxPriceMatch(item, brandMaxPrices);
     if (brandPriceCapMatch && item.price > brandPriceCapMatch.maxPrice) {
       discardedByBrandPriceCap++;
-      continue; // Discard: passes discount threshold, but price exceeds brand price cap
+      continue;
     }
 
     totalMetCriteria++;
 
-    const itemKey = getCanonicalItemKey(item);
-    if (!itemKey) continue;
+    const rawItemKey = getCanonicalItemKey(item);
+    if (!rawItemKey) continue;
+    const itemKey = `${storePrefix}${rawItemKey}`;
 
-    // Intra-run deduplication: if multiple variants/sizes of the same product exist in this batch
     if (seenInCurrentRun.has(itemKey)) {
       const existingAlert = seenInCurrentRun.get(itemKey);
-      // Keep higher discount; if discount is equal, keep lower price
       if (item.discount > (existingAlert.discount || 0) || (item.discount === existingAlert.discount && item.price < existingAlert.price)) {
         existingAlert.price = item.price;
         existingAlert.mrp = item.mrp;
@@ -474,8 +411,6 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
       continue;
     }
 
-    // Determine cycle for this specific item:
-    // If weeklyCategories includes item.category, or if campaign-level refreshCycle is weekly
     const isItemWeekly = (weeklyCategories && (
       weeklyCategories.includes(item.category) ||
       (item.superCategory && weeklyCategories.includes(item.superCategory))
@@ -486,9 +421,7 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
 
     const prev = cache.items[itemKey];
     const prevAlertedDisc = prev ? (prev.lastAlertedDiscount !== undefined ? prev.lastAlertedDiscount : prev.discount) : null;
-    const prevAlertedPrice = prev ? (prev.lastAlertedPrice !== undefined ? prev.lastAlertedPrice : prev.price) : null;
 
-    // Has discount percentage changed from the last alerted discount?
     const isDiscountChange = prev && prevAlertedDisc !== null && (item.discount !== prevAlertedDisc);
     const isPriceDrop = isDiscountChange && (item.discount > prevAlertedDisc);
 
@@ -501,26 +434,18 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     let alertType = 'NEW_DEAL';
 
     if (isFirstRunOfItemCycle) {
-      // First run of the cycle (daily morning reset at 10:00 AM IST or weekly reset on resetDay)
       shouldAlert = true;
       alertType = prev ? (itemCycle === 'weekly' ? 'WEEKLY_REFRESH' : 'DAILY_DROP') : 'NEW_DEAL';
     } else if (!prev || !alreadyAlertedInCycle) {
-      // Brand new item or first time meeting criteria in this cycle
       shouldAlert = true;
       alertType = 'NEW_DEAL';
     } else if (isDiscountChange) {
-      // Discount percentage changed while still meeting threshold (e.g., 70% -> 80% or 80% -> 75%)
       shouldAlert = true;
       alertType = isPriceDrop ? 'PRICE_DROP' : 'DISCOUNT_CHANGE';
     } else {
-      // Already alerted in this cycle at the SAME discount:
-      // Suppress duplicate alert (even if item flickered out of stock or below threshold and returned at same discount).
       shouldAlert = false;
     }
 
-    // 30-Day Static Price Cooldown:
-    // If item is a candidate (Decor, Cables, Smartwatches, Fashion Jewelry, Inflated-MRP brands),
-    // and was previously alerted, suppress if its price hasn't dropped within 30 days.
     const isCooldownCandidate = isStaticCooldownCandidate(item);
     if (shouldAlert && isCooldownCandidate && prev && (prev.lastAlertedPrice !== undefined && prev.lastAlertedPrice !== null)) {
       const isPriceSameOrHigher = item.price >= prev.lastAlertedPrice;
@@ -528,7 +453,6 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
       const daysSinceAlert = (now - lastAlertTime) / (24 * 60 * 60 * 1000);
 
       if (isPriceSameOrHigher && daysSinceAlert < 30) {
-        // Price has not dropped and 30-day cooldown has not expired: suppress alert
         shouldAlert = false;
       }
     }
@@ -536,6 +460,8 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     if (shouldAlert) {
       const alertObj = {
         ...item,
+        storeId: storeId || null,
+        storeName: storeName || null,
         alertType,
         prevPrice: prev ? (prev.lastAlertedPrice !== undefined ? prev.lastAlertedPrice : prev.price) : null,
         prevDiscount: prev ? (prev.lastAlertedDiscount !== undefined ? prev.lastAlertedDiscount : prev.discount) : null,
@@ -548,6 +474,8 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
 
       cache.items[itemKey] = {
         name: item.name,
+        storeId: storeId || null,
+        storeName: storeName || null,
         category: item.category || '',
         superCategory: item.superCategory || '',
         podId: item.podId || null,
@@ -569,11 +497,12 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
         lastSeen: now
       };
     } else {
-      // Keep tracking presence in cache without triggering Telegram alert
       seenInCurrentRun.set(itemKey, { price: item.price, discount: item.discount, alertType: null });
       if (!cache.items[itemKey]) {
         cache.items[itemKey] = {
           name: item.name,
+          storeId: storeId || null,
+          storeName: storeName || null,
           category: item.category || '',
           superCategory: item.superCategory || '',
           podId: item.podId || null,
@@ -602,21 +531,31 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     }
   }
 
-  // Sort deals descending by discount percentage (highest discount first)
   alertList.sort((a, b) => b.discount - a.discount);
 
   const suppressedCount = Math.max(0, totalMetCriteria - alertList.length);
-  console.log(`[DealTracker:${campaignKey}] Total Scanned: ${items.length} | Meets Criteria: ${totalMetCriteria} | Discarded by Brand Threshold: ${discardedByBrandThreshold} | Discarded by Price Cap: ${discardedByBrandPriceCap} | Alerts Sent: ${alertList.length} | Suppressed Duplicates: ${suppressedCount} (Cycle: ${refreshCycle}/${cycleId})`);
+  const storeLogLabel = storeName ? `${storeName} (${storeId})` : (storeId || 'default');
+  console.log(`[DealTracker:${campaignKey} | ${storeLogLabel}] Scanned: ${items.length} | Meets Criteria: ${totalMetCriteria} | Brand Filtered: ${discardedByBrandThreshold} | Price Capped: ${discardedByBrandPriceCap} | Alerts: ${alertList.length} | Suppressed: ${suppressedCount}`);
 
-  // Update run metadata
   cache.lastDate = dateStr;
   cache.lastRunHour = hour;
   cache.lastRunId = runId;
   cache.lastCycleId = cycleId;
   cache.lastDailyCycleId = dailyCycleId;
   cache.lastWeeklyCycleId = weeklyCycleId;
-  cache.lastRuns[runId] = {
+
+  cache.storeCycles[storeCycleKey] = {
+    lastDate: dateStr,
+    lastRunHour: hour,
+    lastCycleId: cycleId,
+    lastDailyCycleId: dailyCycleId,
+    lastWeeklyCycleId: weeklyCycleId
+  };
+
+  cache.lastRuns[`${runId}-${storeCycleKey}`] = {
     timestamp: now,
+    storeId: storeId || null,
+    storeName: storeName || null,
     cycleId,
     refreshCycle,
     totalItems: items.length,
@@ -624,17 +563,15 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     suppressedCount
   };
 
-  // 1. Prune lastRuns to keep only the most recent 50 entries
   const runKeys = Object.keys(cache.lastRuns || {});
-  if (runKeys.length > 50) {
+  if (runKeys.length > 150) {
     runKeys.sort((a, b) => (cache.lastRuns[a].timestamp || 0) - (cache.lastRuns[b].timestamp || 0));
-    const excess = runKeys.length - 50;
+    const excess = runKeys.length - 150;
     for (let i = 0; i < excess; i++) {
       delete cache.lastRuns[runKeys[i]];
     }
   }
 
-  // 2. Prune items inactive for > 60 days (allows 30-day cooldown items to safely remain in history)
   const SIXTY_DAYS_MS = 60 * 24 * 60 * 60 * 1000;
   for (const [key, itm] of Object.entries(cache.items || {})) {
     if (now - (itm.lastSeen || 0) > SIXTY_DAYS_MS) {
