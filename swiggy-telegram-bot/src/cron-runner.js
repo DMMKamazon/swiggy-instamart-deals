@@ -1,4 +1,6 @@
 require('dotenv').config();
+const fs = require('fs');
+const path = require('path');
 const TelegramBot = require('node-telegram-bot-api');
 const config = require('../config.json');
 const { fetchEssentialAisleDeals, fetchNoiceDeals } = require('./swiggyApi');
@@ -11,6 +13,19 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const chatId = process.env.TELEGRAM_CHAT_ID;
 const minDiscount = parseInt(process.env.MIN_DISCOUNT_PERCENT, 10) || config.minDiscount || 70;
+
+const CAMPAIGN_ORDER = [
+  'fresh',
+  'grocery',
+  'treats',
+  'munchies',
+  'beverages',
+  'personalCare',
+  'lifestyle',
+  'household',
+  'clearance',
+  'noice'
+];
 
 function resolveStores() {
   let rawStores = [];
@@ -62,16 +77,29 @@ function resolveStores() {
 const args = process.argv.slice(2);
 let modeArg = 'auto';
 let skipSync = false;
+let collectOnly = false;
+let outputPath = '';
+let mergeDir = '';
 let storeFilterArg = process.env.SWIGGY_TARGET_STORE || '';
 
 for (let i = 0; i < args.length; i++) {
   const arg = args[i];
   if (arg === '--skip-sync') {
     skipSync = true;
+  } else if (arg === '--collect-only') {
+    collectOnly = true;
   } else if (arg === '--store' && args[i + 1]) {
     storeFilterArg = String(args[++i]).trim();
   } else if (arg.startsWith('--store=')) {
     storeFilterArg = arg.slice('--store='.length).trim();
+  } else if (arg === '--output' && args[i + 1]) {
+    outputPath = String(args[++i]).trim();
+  } else if (arg.startsWith('--output=')) {
+    outputPath = arg.slice('--output='.length).trim();
+  } else if (arg === '--merge-dir' && args[i + 1]) {
+    mergeDir = String(args[++i]).trim();
+  } else if (arg.startsWith('--merge-dir=')) {
+    mergeDir = arg.slice('--merge-dir='.length).trim();
   } else if (!arg.startsWith('--')) {
     modeArg = arg.toLowerCase();
   }
@@ -107,9 +135,32 @@ if (storeFilterArg) {
   stores = matched;
 }
 
-if (stores.length === 0) {
+if (!mergeDir && stores.length === 0) {
   console.error('❌ FATAL: No stores configured or matched! Check "stores" in config.json or --store flag.');
   process.exit(1);
+}
+
+function getTimeStringIST() {
+  const timeFormatter = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'Asia/Kolkata',
+    hour: 'numeric',
+    minute: '2-digit',
+    hour12: true
+  });
+  return timeFormatter.format(new Date()) + ' IST';
+}
+
+function getIstClock() {
+  const now = new Date();
+  const istOffset = 5.5 * 60 * 60 * 1000;
+  const istDate = new Date(now.getTime() + istOffset);
+  return {
+    istDate,
+    hours: istDate.getUTCHours(),
+    minutes: istDate.getUTCMinutes(),
+    seconds: istDate.getUTCSeconds(),
+    ms: istDate.getUTCMilliseconds()
+  };
 }
 
 async function syncToHourMark(skip = false, targetBufferSecs = 30) {
@@ -118,11 +169,7 @@ async function syncToHourMark(skip = false, targetBufferSecs = 30) {
     return;
   }
 
-  const istOffsetMs = 5.5 * 60 * 60 * 1000;
-  const istNow = new Date(Date.now() + istOffsetMs);
-  const mins = istNow.getUTCMinutes();
-  const secs = istNow.getUTCSeconds();
-  const ms = istNow.getUTCMilliseconds();
+  const { hours, minutes: mins, seconds: secs, ms } = getIstClock();
 
   const isGitHubScheduled = process.env.GITHUB_EVENT_NAME === 'schedule';
   if (isGitHubScheduled) {
@@ -149,20 +196,174 @@ async function syncToHourMark(skip = false, targetBufferSecs = 30) {
       await sleep(msToWait);
     }
   } else {
-    console.log(`[Sync] Running immediately at ${String(istNow.getUTCHours()).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')} IST.`);
+    console.log(`[Sync] Running immediately at ${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')} IST.`);
   }
 }
 
-async function runSubcategoryCampaign(campaignKey, campaignCfg, options = {}) {
-  const { bot, chatId, storeConfig, threshold, timeString, forceThreshold = false } = options;
-  const name = campaignCfg.name || campaignKey;
-  const tag = campaignCfg.tag || '';
+function getCampaignSettings(campaignKey, campaigns, userDiscounts) {
+  let cfg = {};
+  let envVal = null;
+  let userVal = null;
+  let defaultThreshold = 70;
+  let defaultRefresh = 'daily';
+
+  switch (campaignKey) {
+    case 'fresh':
+      cfg = campaigns.fresh || campaigns.essentials || {};
+      envVal = process.env.FRESH_MIN_DISCOUNT || process.env.ESSENTIALS_MIN_DISCOUNT;
+      userVal = userDiscounts.fresh || userDiscounts.essentials;
+      defaultThreshold = 60;
+      break;
+    case 'grocery':
+      cfg = campaigns.grocery || campaigns.essentials || {};
+      envVal = process.env.GROCERY_MIN_DISCOUNT || process.env.ESSENTIALS_MIN_DISCOUNT;
+      userVal = userDiscounts.grocery || userDiscounts.essentials;
+      defaultThreshold = 60;
+      break;
+    case 'treats':
+      cfg = campaigns.treats || {};
+      envVal = process.env.TREATS_MIN_DISCOUNT;
+      userVal = userDiscounts.treats;
+      defaultThreshold = 70;
+      break;
+    case 'munchies':
+      cfg = campaigns.munchies || campaigns.treats || {};
+      envVal = process.env.MUNCHIES_MIN_DISCOUNT || process.env.TREATS_MIN_DISCOUNT;
+      userVal = userDiscounts.munchies;
+      defaultThreshold = 70;
+      break;
+    case 'beverages':
+      cfg = campaigns.beverages || {};
+      envVal = process.env.BEVERAGES_MIN_DISCOUNT;
+      userVal = userDiscounts.beverages;
+      defaultThreshold = 70;
+      break;
+    case 'personalCare':
+      cfg = campaigns.personalCare || campaigns.personal || {};
+      envVal = process.env.PERSONAL_MIN_DISCOUNT || process.env.PERSONALCARE_MIN_DISCOUNT;
+      userVal = userDiscounts.personalCare || userDiscounts.personal;
+      defaultThreshold = 70;
+      break;
+    case 'lifestyle':
+      cfg = campaigns.lifestyle || {};
+      envVal = process.env.LIFESTYLE_MIN_DISCOUNT;
+      userVal = userDiscounts.lifestyle;
+      defaultThreshold = 85;
+      defaultRefresh = 'weekly';
+      break;
+    case 'household':
+      cfg = campaigns.household || campaigns.cleaning || {};
+      envVal = process.env.HOUSEHOLD_MIN_DISCOUNT || process.env.CLEANING_MIN_DISCOUNT;
+      userVal = userDiscounts.household;
+      defaultThreshold = 70;
+      break;
+    case 'clearance':
+      cfg = campaigns.clearance || {};
+      envVal = process.env.CLEARANCE_MIN_DISCOUNT;
+      userVal = userDiscounts.clearance;
+      defaultThreshold = 89;
+      break;
+    case 'noice':
+      cfg = campaigns.noice || {};
+      envVal = process.env.NOICE_MIN_DISCOUNT;
+      userVal = null;
+      defaultThreshold = minDiscount || 50;
+      defaultRefresh = 'weekly';
+      break;
+    default:
+      cfg = campaigns[campaignKey] || {};
+      break;
+  }
+
+  const name = cfg.name || (campaignKey === 'noice' ? 'The NOICE Store' : campaignKey);
+  const tag = cfg.tag || (campaignKey === 'noice' ? '✨' : '');
   const headerName = tag ? `${tag} ${name}` : name;
+  const threshold = parseInt(envVal || userVal, 10) || cfg.minDiscount || defaultThreshold;
+  const forceThreshold = campaignKey === 'noice' ? false : Boolean(envVal || userVal);
+
+  return {
+    cfg,
+    name,
+    headerName,
+    threshold,
+    forceThreshold,
+    refreshCycle: cfg.refreshCycle || defaultRefresh,
+    weeklyResetDay: cfg.weeklyResetDay !== undefined ? cfg.weeklyResetDay : 1,
+    weeklyCategories: cfg.weeklyCategories || config.weeklyCategories || ['Electronics and Appliances']
+  };
+}
+
+function resolveWorkerFlags(modeString, isWithinHours) {
+  const flags = {
+    fresh: false,
+    grocery: false,
+    treats: false,
+    munchies: false,
+    beverages: false,
+    personalCare: false,
+    lifestyle: false,
+    household: false,
+    clearance: false,
+    noice: false
+  };
+
+  const tokens = String(modeString || 'auto')
+    .split(',')
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+
+  for (const tk of tokens) {
+    if (tk === 'fresh' || tk === 'produce') flags.fresh = true;
+    else if (tk === 'grocery' || tk === 'staples') flags.grocery = true;
+    else if (tk === 'essentials' || tk === 'keywords' || tk === 'aisles') {
+      flags.fresh = true;
+      flags.grocery = true;
+    } else if (tk === 'treats' || tk === 'sweets') flags.treats = true;
+    else if (tk === 'munchies' || tk === 'snacks') flags.munchies = true;
+    else if (tk === 'beverages' || tk === 'drinks' || tk === 'juices') flags.beverages = true;
+    else if (tk === 'personal' || tk === 'personalcare') flags.personalCare = true;
+    else if (tk === 'lifestyle' || tk === 'baby') flags.lifestyle = true;
+    else if (tk === 'household' || tk === 'cleaning') flags.household = true;
+    else if (tk === 'clearance') flags.clearance = true;
+    else if (tk === 'noice') flags.noice = true;
+    else if (tk === 'group1' || tk === 'g1') {
+      flags.fresh = flags.grocery = flags.personalCare = true;
+    } else if (tk === 'group2' || tk === 'g2') {
+      flags.treats = flags.munchies = flags.beverages = true;
+    } else if (tk === 'group3' || tk === 'g3') {
+      flags.lifestyle = flags.household = flags.clearance = true;
+    } else if (tk === 'auto' && isWithinHours) {
+      flags.fresh = flags.grocery = flags.treats = flags.munchies = flags.beverages = flags.personalCare = flags.lifestyle = flags.household = flags.clearance = true;
+    }
+  }
+
+  return flags;
+}
+
+async function scrapeCampaignRaw(campaignKey, campaignCfg, storeConfig) {
+  const name = campaignCfg.name || campaignKey;
   const storeLabel = `${storeConfig.name} (${storeConfig.sid})`;
   const subcategories = campaignCfg.subcategories || [];
   const searchKeywords = campaignCfg.searchKeywords || [];
 
-  console.log(`\n--- [${storeLabel}] Running ${name} (${subcategories.length} Subcategories, ${searchKeywords.length} Search Keywords) ---`);
+  if (campaignKey === 'noice') {
+    console.log(`\n--- [${storeLabel}] Scraping The NOICE Store ---`);
+    try {
+      const items = await fetchNoiceDeals(storeConfig);
+      if (items && items.length > 0) {
+        return {
+          ok: true,
+          items: items.map((it) => ({ ...it, storeId: storeConfig.sid, storeName: storeConfig.name }))
+        };
+      }
+      return { ok: false, items: [] };
+    } catch (e) {
+      console.error(`[noice | ${storeConfig.name}] Error:`, e.message);
+      return { ok: false, items: [] };
+    }
+  }
+
+  console.log(`\n--- [${storeLabel}] Scraping ${name} (${subcategories.length} Subcategories, ${searchKeywords.length} Search Keywords) ---`);
 
   let items = [];
   let attempts = 0;
@@ -180,11 +381,17 @@ async function runSubcategoryCampaign(campaignKey, campaignCfg, options = {}) {
       });
 
       if (items && items.length > 0) {
-        console.log(`[${campaignKey} | ${storeConfig.name}] Scraped ${items.length} items.`);
-        break;
-      } else {
-        console.warn(`[${campaignKey} | ${storeConfig.name}] Attempt ${attempts}/${maxAttempts}: Swiggy returned 0 items.`);
+        console.log(`[${campaignKey} | ${storeConfig.name}] Scraped ${items.length} in-stock items.`);
+        return {
+          ok: true,
+          items: items.map((it) => ({
+            ...it,
+            storeId: it.storeId || storeConfig.sid,
+            storeName: it.storeName || storeConfig.name
+          }))
+        };
       }
+      console.warn(`[${campaignKey} | ${storeConfig.name}] Attempt ${attempts}/${maxAttempts}: Swiggy returned 0 items.`);
     } catch (e) {
       console.error(`[${campaignKey} | ${storeConfig.name}] Attempt ${attempts}/${maxAttempts} error:`, e.message);
     }
@@ -196,82 +403,129 @@ async function runSubcategoryCampaign(campaignKey, campaignCfg, options = {}) {
     }
   }
 
-  if (items.length > 0) {
-    const refreshCycle = campaignCfg.refreshCycle || 'daily';
-    const weeklyResetDay = campaignCfg.weeklyResetDay !== undefined ? campaignCfg.weeklyResetDay : 1;
-    const weeklyCategories = campaignCfg.weeklyCategories || config.weeklyCategories || ['Electronics and Appliances'];
-    const alerts = findAlertWorthyDeals(items, threshold, campaignKey, {
-      storeId: storeConfig.sid,
-      storeName: storeConfig.name,
-      refreshCycle,
-      weeklyResetDay,
-      weeklyCategories,
-      forceThreshold: Boolean(forceThreshold)
+  console.error(`[${campaignKey} | ${storeConfig.name}] All retry attempts failed or returned 0 items.`);
+  return { ok: false, items: [] };
+}
+
+function collectJsonFilesRecursive(dirPath) {
+  const results = [];
+  if (!fs.existsSync(dirPath)) return results;
+
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true });
+  for (const entry of entries) {
+    const fullPath = path.join(dirPath, entry.name);
+    if (entry.isDirectory()) {
+      results.push(...collectJsonFilesRecursive(fullPath));
+    } else if (entry.isFile() && entry.name.endsWith('.json')) {
+      results.push(fullPath);
+    }
+  }
+  return results;
+}
+
+function createTelegramBot() {
+  if (token && token !== 'your_bot_token_here') {
+    return new TelegramBot(token, { polling: false });
+  }
+  console.warn('[CronRunner] No TELEGRAM_BOT_TOKEN configured. Will cache without sending Telegram alerts.');
+  return null;
+}
+
+async function runMergeAndNotify(dirPath) {
+  console.log(`[CronRunner] MERGE MODE | Reading scraped pod artifacts from: ${dirPath}`);
+  const brandCount = Object.keys(config.brandThresholds || {}).length;
+  if (brandCount > 0) {
+    console.log(`[CronRunner] 🏷️ Brand Threshold Filter Active (${brandCount} brand rules loaded).`);
+  }
+
+  const jsonFiles = collectJsonFilesRecursive(dirPath);
+  if (jsonFiles.length === 0) {
+    console.warn(`[CronRunner] No artifact JSON files found in "${dirPath}". Nothing to merge (possibly outside operating hours or all scrapes aborted).`);
+    return;
+  }
+
+  console.log(`[CronRunner] Found ${jsonFiles.length} artifact file(s). Merging across all pods...`);
+
+  const mergedByCampaign = {};
+  const contributingStoreIds = new Set();
+  const failedRecords = [];
+
+  for (const filePath of jsonFiles) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
+      if (Array.isArray(parsed.stores)) {
+        for (const s of parsed.stores) {
+          if (s?.sid) contributingStoreIds.add(String(s.sid));
+        }
+      }
+      if (Array.isArray(parsed.failed)) {
+        failedRecords.push(...parsed.failed);
+      }
+      const campaignMap = parsed.campaigns || {};
+      for (const [cKey, items] of Object.entries(campaignMap)) {
+        if (!Array.isArray(items) || items.length === 0) continue;
+        if (!mergedByCampaign[cKey]) mergedByCampaign[cKey] = [];
+        for (const item of items) {
+          if (item?.storeId) contributingStoreIds.add(String(item.storeId));
+          mergedByCampaign[cKey].push(item);
+        }
+      }
+    } catch (e) {
+      console.warn(`[CronRunner] Failed to parse artifact ${filePath}:`, e.message);
+    }
+  }
+
+  const podCount = contributingStoreIds.size || allConfiguredStores.length;
+  console.log(`[CronRunner] Merged data from ${podCount} store pod(s). Campaigns with data: ${Object.keys(mergedByCampaign).join(', ') || 'none'}`);
+  if (failedRecords.length > 0) {
+    console.warn(`[CronRunner] ⚠️ ${failedRecords.length} pod-campaign scrape(s) had errors in Stage 1.`);
+  }
+
+  const bot = createTelegramBot();
+  const timeString = getTimeStringIST();
+  const user = chatId ? getUser(chatId, allConfiguredStores[0] || {}) : null;
+  const userDiscounts = user?.workerDiscounts || {};
+  const campaigns = config.campaigns || {};
+
+  let totalAlertsSent = 0;
+
+  for (const campaignKey of CAMPAIGN_ORDER) {
+    const campaignItems = mergedByCampaign[campaignKey];
+    if (!campaignItems || campaignItems.length === 0) continue;
+
+    const settings = getCampaignSettings(campaignKey, campaigns, userDiscounts);
+    const alerts = findAlertWorthyDeals(campaignItems, settings.threshold, campaignKey, {
+      crossPod: true,
+      refreshCycle: settings.refreshCycle,
+      weeklyResetDay: settings.weeklyResetDay,
+      weeklyCategories: settings.weeklyCategories,
+      forceThreshold: settings.forceThreshold
     });
-    console.log(`[${campaignKey} | ${storeConfig.name}] Found ${alerts.length} alert-worthy deals (≥ ${threshold}% OFF).`);
+
+    console.log(`[Merge | ${campaignKey}] ${campaignItems.length} raw pod items -> ${alerts.length} unique best-price alert(s) (≥ ${settings.threshold}% OFF).`);
+
     if (bot && chatId && alerts.length > 0) {
       await sendBatchAlerts(bot, chatId, alerts, {
         timeString,
-        workerInfo: headerName,
-        storeName: storeConfig.name
+        workerInfo: settings.headerName,
+        crossPod: true,
+        podCount
       });
-    }
-    return true;
-  } else {
-    console.error(`[${campaignKey} | ${storeConfig.name}] All retry attempts failed or returned 0 items.`);
-    return false;
-  }
-}
-
-function resolveWorkerFlags(modeString, isWithinHours) {
-  const flags = {
-    fresh: false,
-    grocery: false,
-    treats: false,
-    munchies: false,
-    beverages: false,
-    personal: false,
-    lifestyle: false,
-    household: false,
-    clearance: false,
-    noice: false
-  };
-
-  const tokens = String(modeString || 'auto')
-    .split(',')
-    .map((t) => t.trim().toLowerCase())
-    .filter(Boolean);
-
-  for (const token of tokens) {
-    if (token === 'fresh' || token === 'produce') flags.fresh = true;
-    else if (token === 'grocery' || token === 'staples') flags.grocery = true;
-    else if (token === 'essentials' || token === 'keywords' || token === 'aisles') {
-      flags.fresh = true;
-      flags.grocery = true;
-    } else if (token === 'treats' || token === 'sweets') flags.treats = true;
-    else if (token === 'munchies' || token === 'snacks') flags.munchies = true;
-    else if (token === 'beverages' || token === 'drinks' || token === 'juices') flags.beverages = true;
-    else if (token === 'personal' || token === 'personalcare') flags.personal = true;
-    else if (token === 'lifestyle' || token === 'baby') flags.lifestyle = true;
-    else if (token === 'household' || token === 'cleaning') flags.household = true;
-    else if (token === 'clearance') flags.clearance = true;
-    else if (token === 'noice') flags.noice = true;
-    else if (token === 'group1' || token === 'g1') {
-      flags.fresh = flags.grocery = flags.personal = true;
-    } else if (token === 'group2' || token === 'g2') {
-      flags.treats = flags.munchies = flags.beverages = true;
-    } else if (token === 'group3' || token === 'g3') {
-      flags.lifestyle = flags.household = flags.clearance = true;
-    } else if (token === 'auto' && isWithinHours) {
-      flags.fresh = flags.grocery = flags.treats = flags.munchies = flags.beverages = flags.personal = flags.lifestyle = flags.household = flags.clearance = true;
+      totalAlertsSent += alerts.length;
     }
   }
 
-  return flags;
+  console.log(`\n[CronRunner] Merge & notify complete. Total unique cross-pod deals alerted: ${totalAlertsSent}.`);
 }
 
 async function main() {
-  console.log(`[CronRunner] Mode: ${modeArg.toUpperCase()} | Tracking ${stores.length} Store(s): ${stores.map((s) => `${s.name} [${s.sid}]`).join(', ')}`);
+  // Stage 2: Cross-pod merge & Telegram delivery
+  if (mergeDir) {
+    await runMergeAndNotify(mergeDir);
+    return;
+  }
+
+  console.log(`[CronRunner] Mode: ${modeArg.toUpperCase()}${collectOnly ? ' (COLLECT-ONLY)' : ''} | Tracking ${stores.length} Store(s): ${stores.map((s) => `${s.name} [${s.sid}]`).join(', ')}`);
   const brandCount = Object.keys(config.brandThresholds || {}).length;
   if (brandCount > 0) {
     console.log(`[CronRunner] 🏷️ Brand Threshold Filter Active (${brandCount} brand rules loaded).`);
@@ -279,27 +533,7 @@ async function main() {
 
   await syncToHourMark(skipSync);
 
-  let bot = null;
-  if (token && token !== 'your_bot_token_here') {
-    bot = new TelegramBot(token, { polling: false });
-  } else {
-    console.warn('[CronRunner] No TELEGRAM_BOT_TOKEN configured. Will scrape and cache without sending Telegram alerts.');
-  }
-
-  const now = new Date();
-  const istOffset = 5.5 * 60 * 60 * 1000;
-  const istDate = new Date(now.getTime() + istOffset);
-  const istHours = istDate.getUTCHours();
-  const istMinutes = istDate.getUTCMinutes();
-
-  const timeFormatter = new Intl.DateTimeFormat('en-US', {
-    timeZone: 'Asia/Kolkata',
-    hour: 'numeric',
-    minute: '2-digit',
-    hour12: true
-  });
-  const timeString = timeFormatter.format(new Date()) + ' IST';
-
+  const { hours: istHours, minutes: istMinutes } = getIstClock();
   const isWithinHours = (istHours >= 9 && istHours <= 23) || (istHours === 0 && istMinutes <= 15);
   const isGitHubScheduled = process.env.GITHUB_EVENT_NAME === 'schedule';
 
@@ -309,9 +543,11 @@ async function main() {
   }
 
   const flags = resolveWorkerFlags(modeArg, isWithinHours);
-  const user = chatId ? getUser(chatId, stores[0]) : null;
-  const userDiscounts = user?.workerDiscounts || {};
+  const activeCampaignKeys = CAMPAIGN_ORDER.filter((key) => flags[key]);
   const campaigns = config.campaigns || {};
+
+  const collectedByCampaign = {};
+  const failedRecords = [];
   let anyWorkerFailed = false;
 
   for (let sIdx = 0; sIdx < stores.length; sIdx++) {
@@ -320,163 +556,97 @@ async function main() {
     console.log(`🏪 Location ${sIdx + 1}/${stores.length}: ${activeStore.name} (Pod: ${activeStore.sid})`);
     console.log(`====================================================`);
 
-    const tasks = [];
+    for (let cIdx = 0; cIdx < activeCampaignKeys.length; cIdx++) {
+      const campaignKey = activeCampaignKeys[cIdx];
+      const settings = getCampaignSettings(campaignKey, campaigns, {});
+      const res = await scrapeCampaignRaw(campaignKey, settings.cfg, activeStore);
 
-    if (flags.fresh) {
-      const cfg = campaigns.fresh || campaigns.essentials || {};
-      const envVal = process.env.FRESH_MIN_DISCOUNT || process.env.ESSENTIALS_MIN_DISCOUNT;
-      const userVal = userDiscounts.fresh || userDiscounts.essentials;
-      tasks.push(() => runSubcategoryCampaign('fresh', cfg, {
-        bot, chatId, storeConfig: activeStore,
-        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 60,
-        forceThreshold: Boolean(envVal || userVal),
-        timeString
-      }));
-    }
-
-    if (flags.grocery) {
-      const cfg = campaigns.grocery || campaigns.essentials || {};
-      const envVal = process.env.GROCERY_MIN_DISCOUNT || process.env.ESSENTIALS_MIN_DISCOUNT;
-      const userVal = userDiscounts.grocery || userDiscounts.essentials;
-      tasks.push(() => runSubcategoryCampaign('grocery', cfg, {
-        bot, chatId, storeConfig: activeStore,
-        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 60,
-        forceThreshold: Boolean(envVal || userVal),
-        timeString
-      }));
-    }
-
-    if (flags.treats) {
-      const cfg = campaigns.treats || {};
-      const envVal = process.env.TREATS_MIN_DISCOUNT;
-      const userVal = userDiscounts.treats;
-      tasks.push(() => runSubcategoryCampaign('treats', cfg, {
-        bot, chatId, storeConfig: activeStore,
-        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 70,
-        forceThreshold: Boolean(envVal || userVal),
-        timeString
-      }));
-    }
-
-    if (flags.munchies) {
-      const cfg = campaigns.munchies || campaigns.treats || {};
-      const envVal = process.env.MUNCHIES_MIN_DISCOUNT || process.env.TREATS_MIN_DISCOUNT;
-      const userVal = userDiscounts.munchies;
-      tasks.push(() => runSubcategoryCampaign('munchies', cfg, {
-        bot, chatId, storeConfig: activeStore,
-        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 70,
-        forceThreshold: Boolean(envVal || userVal),
-        timeString
-      }));
-    }
-
-    if (flags.beverages) {
-      const cfg = campaigns.beverages || {};
-      const envVal = process.env.BEVERAGES_MIN_DISCOUNT;
-      const userVal = userDiscounts.beverages;
-      tasks.push(() => runSubcategoryCampaign('beverages', cfg, {
-        bot, chatId, storeConfig: activeStore,
-        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 70,
-        forceThreshold: Boolean(envVal || userVal),
-        timeString
-      }));
-    }
-
-    if (flags.personal) {
-      const cfg = campaigns.personalCare || campaigns.personal || {};
-      const envVal = process.env.PERSONAL_MIN_DISCOUNT || process.env.PERSONALCARE_MIN_DISCOUNT;
-      const userVal = userDiscounts.personalCare || userDiscounts.personal;
-      tasks.push(() => runSubcategoryCampaign('personalCare', cfg, {
-        bot, chatId, storeConfig: activeStore,
-        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 70,
-        forceThreshold: Boolean(envVal || userVal),
-        timeString
-      }));
-    }
-
-    if (flags.lifestyle) {
-      const cfg = campaigns.lifestyle || {};
-      const envVal = process.env.LIFESTYLE_MIN_DISCOUNT;
-      const userVal = userDiscounts.lifestyle;
-      tasks.push(() => runSubcategoryCampaign('lifestyle', cfg, {
-        bot, chatId, storeConfig: activeStore,
-        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 85,
-        forceThreshold: Boolean(envVal || userVal),
-        timeString
-      }));
-    }
-
-    if (flags.household) {
-      const cfg = campaigns.household || campaigns.cleaning || {};
-      const envVal = process.env.HOUSEHOLD_MIN_DISCOUNT || process.env.CLEANING_MIN_DISCOUNT;
-      const userVal = userDiscounts.household;
-      tasks.push(() => runSubcategoryCampaign('household', cfg, {
-        bot, chatId, storeConfig: activeStore,
-        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 70,
-        forceThreshold: Boolean(envVal || userVal),
-        timeString
-      }));
-    }
-
-    if (flags.clearance) {
-      const cfg = campaigns.clearance || {};
-      const envVal = process.env.CLEARANCE_MIN_DISCOUNT;
-      const userVal = userDiscounts.clearance;
-      tasks.push(() => runSubcategoryCampaign('clearance', cfg, {
-        bot, chatId, storeConfig: activeStore,
-        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 89,
-        forceThreshold: Boolean(envVal || userVal),
-        timeString
-      }));
-    }
-
-    if (flags.noice) {
-      const cfg = campaigns.noice || {};
-      const noiceThreshold = parseInt(process.env.NOICE_MIN_DISCOUNT, 10) || cfg.minDiscount || minDiscount || 50;
-      tasks.push(async () => {
-        try {
-          const items = await fetchNoiceDeals(activeStore);
-          if (!items || items.length === 0) return false;
-          const alerts = findAlertWorthyDeals(items, noiceThreshold, 'noice', {
-            storeId: activeStore.sid,
-            storeName: activeStore.name,
-            refreshCycle: cfg.refreshCycle || 'weekly',
-            weeklyResetDay: cfg.weeklyResetDay !== undefined ? cfg.weeklyResetDay : 1
-          });
-          if (bot && chatId && alerts.length > 0) {
-            await sendBatchAlerts(bot, chatId, alerts, {
-              timeString,
-              workerInfo: '✨ The NOICE Store',
-              storeName: activeStore.name
-            });
-          }
-          return true;
-        } catch (e) {
-          console.error(`[NOICE | ${activeStore.name}] Error:`, e.message);
-          return false;
-        }
-      });
-    }
-
-    for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
-      const ok = await tasks[tIdx]();
-      if (!ok) anyWorkerFailed = true;
+      if (res.ok && res.items.length > 0) {
+        if (!collectedByCampaign[campaignKey]) collectedByCampaign[campaignKey] = [];
+        collectedByCampaign[campaignKey].push(...res.items);
+      } else {
+        anyWorkerFailed = true;
+        failedRecords.push({
+          campaignKey,
+          storeId: activeStore.sid,
+          storeName: activeStore.name
+        });
+      }
 
       // Brief pause between campaigns on the same runner IP
-      if (tIdx < tasks.length - 1) {
+      if (cIdx < activeCampaignKeys.length - 1) {
         await sleep(2500);
       }
     }
 
-    // Brief cooldown between store pods when running multiple stores locally
     if (sIdx < stores.length - 1) {
       console.log(`[CronRunner] Cooling down 3s before next store pod...`);
       await sleep(3000);
     }
   }
 
+  // Stage 1: Write JSON artifact and exit (Stage 2 merges all pods & sends alerts)
+  if (collectOnly) {
+    const targetFile = outputPath || path.join(__dirname, '..', 'artifacts', `scrape-${stores.map((s) => s.sid).join('-')}.json`);
+    const dir = path.dirname(targetFile);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const payload = {
+      generatedAt: Date.now(),
+      mode: modeArg,
+      stores: stores.map((s) => ({ sid: s.sid, name: s.name })),
+      campaigns: collectedByCampaign,
+      failed: failedRecords
+    };
+    fs.writeFileSync(targetFile, JSON.stringify(payload), 'utf8');
+    const totalSaved = Object.values(collectedByCampaign).reduce((sum, arr) => sum + arr.length, 0);
+    console.log(`\n[CronRunner] Saved ${totalSaved} scraped in-stock items to ${targetFile}.`);
+
+    if (anyWorkerFailed) {
+      console.error('[CronRunner] One or more campaign scrapes failed. Exiting with code 1 for auto-retry.');
+      process.exit(1);
+    }
+    return;
+  }
+
+  // Local / direct run: Deduplicate across all scanned stores and notify immediately
+  const bot = createTelegramBot();
+  const timeString = getTimeStringIST();
+  const user = chatId ? getUser(chatId, stores[0]) : null;
+  const userDiscounts = user?.workerDiscounts || {};
+  const useCrossPod = stores.length > 1;
+
+  for (const campaignKey of activeCampaignKeys) {
+    const campaignItems = collectedByCampaign[campaignKey] || [];
+    if (campaignItems.length === 0) continue;
+
+    const settings = getCampaignSettings(campaignKey, campaigns, userDiscounts);
+    const alerts = findAlertWorthyDeals(campaignItems, settings.threshold, campaignKey, {
+      crossPod: useCrossPod,
+      storeId: useCrossPod ? '' : stores[0].sid,
+      storeName: useCrossPod ? '' : stores[0].name,
+      refreshCycle: settings.refreshCycle,
+      weeklyResetDay: settings.weeklyResetDay,
+      weeklyCategories: settings.weeklyCategories,
+      forceThreshold: settings.forceThreshold
+    });
+
+    console.log(`[${campaignKey}] Found ${alerts.length} alert-worthy deal(s) (≥ ${settings.threshold}% OFF).`);
+
+    if (bot && chatId && alerts.length > 0) {
+      await sendBatchAlerts(bot, chatId, alerts, {
+        timeString,
+        workerInfo: settings.headerName,
+        storeName: useCrossPod ? null : stores[0].name,
+        crossPod: useCrossPod,
+        podCount: stores.length
+      });
+    }
+  }
+
   if (anyWorkerFailed) {
-    console.error('\n[CronRunner] One or more campaign scans failed. Exiting with code 1 for auto-retry.');
+    console.error('\n[CronRunner] One or more campaign scans failed. Exiting with code 1.');
     process.exit(1);
   }
 
