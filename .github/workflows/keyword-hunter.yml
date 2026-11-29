@@ -13,8 +13,8 @@ on:
         default: false
 
 jobs:
-  hunt:
-    name: ${{ matrix.store.name }} (${{ matrix.group.id }})
+  scrape:
+    name: Scrape ${{ matrix.store.name }} (${{ matrix.group.id }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
@@ -35,10 +35,10 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 22
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
           cache-dependency-path: 'swiggy-telegram-bot/package-lock.json'
 
@@ -46,16 +46,75 @@ jobs:
         working-directory: swiggy-telegram-bot
         run: npm ci || npm install
 
-      - name: Restore Deal Cache
+      - name: Scrape ${{ matrix.store.name }} — ${{ matrix.group.id }}
+        working-directory: swiggy-telegram-bot
+        env:
+          SWIGGY_STORES: ${{ secrets.SWIGGY_STORES }}
+          SWIGGY_STORE_ID: ${{ secrets.SWIGGY_STORE_ID }}
+          SWIGGY_PRIMARY_STORE_ID: ${{ secrets.SWIGGY_PRIMARY_STORE_ID }}
+          SWIGGY_SECONDARY_STORE_ID: ${{ secrets.SWIGGY_SECONDARY_STORE_ID }}
+          SWIGGY_COOKIE: ${{ secrets.SWIGGY_COOKIE }}
+          USE_BROWSER: 'true'
+          SKIP_SYNC: ${{ inputs.skip_sync }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+        run: |
+          mkdir -p artifacts
+          EXTRA_FLAGS=""
+          if [ "$SKIP_SYNC" = "true" ]; then
+            EXTRA_FLAGS="--skip-sync"
+          fi
+          echo "Scraping Pod ${{ matrix.store.name }} (${{ matrix.store.id }}) | Group: ${{ matrix.group.id }} [${{ matrix.group.workers }}]..."
+          node src/cron-runner.js "${{ matrix.group.workers }}" --store "${{ matrix.store.id }}" --collect-only --output "artifacts/scrape-${{ matrix.store.id }}-${{ matrix.group.id }}.json" $EXTRA_FLAGS
+
+      - name: Upload Scraped Deals
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: scrape-${{ matrix.store.id }}-${{ matrix.group.id }}
+          path: swiggy-telegram-bot/artifacts/scrape-${{ matrix.store.id }}-${{ matrix.group.id }}.json
+          retention-days: 1
+          overwrite: true
+          if-no-files-found: ignore
+
+  merge-and-notify:
+    name: Merge All Pods & Send Alerts
+    needs: scrape
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: 'npm'
+          cache-dependency-path: 'swiggy-telegram-bot/package-lock.json'
+
+      - name: Install Dependencies
+        working-directory: swiggy-telegram-bot
+        run: npm ci || npm install
+
+      - name: Restore Unified Deal Cache
         uses: actions/cache/restore@v4
         with:
           path: swiggy-telegram-bot/data
-          key: deal-cache-${{ matrix.store.id }}-${{ matrix.group.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: deal-cache-merged-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            deal-cache-${{ matrix.store.id }}-${{ matrix.group.id }}-${{ github.run_id }}-
-            deal-cache-${{ matrix.store.id }}-${{ matrix.group.id }}-
+            deal-cache-merged-${{ github.run_id }}-
+            deal-cache-merged-
 
-      - name: Run ${{ matrix.store.name }} — ${{ matrix.group.id }}
+      - name: Download All Pod Artifacts
+        continue-on-error: true
+        uses: actions/download-artifact@v8
+        with:
+          pattern: scrape-*
+          path: swiggy-telegram-bot/artifacts
+          merge-multiple: true
+
+      - name: Merge Cross-Pod Deals & Notify Telegram
         working-directory: swiggy-telegram-bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -64,7 +123,6 @@ jobs:
           SWIGGY_STORE_ID: ${{ secrets.SWIGGY_STORE_ID }}
           SWIGGY_PRIMARY_STORE_ID: ${{ secrets.SWIGGY_PRIMARY_STORE_ID }}
           SWIGGY_SECONDARY_STORE_ID: ${{ secrets.SWIGGY_SECONDARY_STORE_ID }}
-          SWIGGY_COOKIE: ${{ secrets.SWIGGY_COOKIE }}
           FRESH_MIN_DISCOUNT: ${{ secrets.FRESH_MIN_DISCOUNT || secrets.ESSENTIALS_MIN_DISCOUNT }}
           GROCERY_MIN_DISCOUNT: ${{ secrets.GROCERY_MIN_DISCOUNT || secrets.ESSENTIALS_MIN_DISCOUNT }}
           ESSENTIALS_MIN_DISCOUNT: ${{ secrets.ESSENTIALS_MIN_DISCOUNT }}
@@ -76,20 +134,14 @@ jobs:
           HOUSEHOLD_MIN_DISCOUNT: ${{ secrets.HOUSEHOLD_MIN_DISCOUNT }}
           CLEARANCE_MIN_DISCOUNT: ${{ secrets.CLEARANCE_MIN_DISCOUNT }}
           BRAND_MIN_DISCOUNTS: ${{ secrets.BRAND_MIN_DISCOUNTS }}
-          USE_BROWSER: 'true'
-          SKIP_SYNC: ${{ inputs.skip_sync }}
           GITHUB_EVENT_NAME: ${{ github.event_name }}
         run: |
-          EXTRA_FLAGS=""
-          if [ "$SKIP_SYNC" = "true" ]; then
-            EXTRA_FLAGS="--skip-sync"
-          fi
-          echo "Executing Pod ${{ matrix.store.name }} (${{ matrix.store.id }}) | Group: ${{ matrix.group.id }} [${{ matrix.group.workers }}]..."
-          node src/cron-runner.js "${{ matrix.group.workers }}" --store "${{ matrix.store.id }}" $EXTRA_FLAGS
+          mkdir -p artifacts
+          node src/cron-runner.js --merge-dir artifacts
 
-      - name: Save Deal Cache
+      - name: Save Unified Deal Cache
         uses: actions/cache/save@v4
         if: always()
         with:
           path: swiggy-telegram-bot/data
-          key: deal-cache-${{ matrix.store.id }}-${{ matrix.group.id }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: deal-cache-merged-${{ github.run_id }}-${{ github.run_attempt }}
