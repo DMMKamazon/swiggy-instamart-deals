@@ -45,37 +45,8 @@ function loadCache(campaignKey = 'default', storeId = '') {
       const content = fs.readFileSync(filePath, 'utf8');
       return JSON.parse(content);
     }
-
-    // One-time fallback to legacy shared cache file if per-store file does not exist yet
-    if (storeId) {
-      const legacyPath = getCacheFilePath(campaignKey, '');
-      if (fs.existsSync(legacyPath)) {
-        const legacy = JSON.parse(fs.readFileSync(legacyPath, 'utf8'));
-        const cleanStore = sanitizeKeyPart(storeId);
-        const storePrefix = `${cleanStore}::`;
-        const filteredItems = {};
-        for (const [k, v] of Object.entries(legacy.items || {})) {
-          if (k.startsWith(storePrefix) || String(v.storeId || '') === cleanStore) {
-            filteredItems[k] = v;
-          }
-        }
-        return {
-          ...createEmptyCache(),
-          lastDate: legacy.lastDate || null,
-          lastRunId: legacy.lastRunId || null,
-          lastRunHour: legacy.lastRunHour ?? null,
-          lastCycleId: legacy.lastCycleId || null,
-          lastDailyCycleId: legacy.lastDailyCycleId || null,
-          lastWeeklyCycleId: legacy.lastWeeklyCycleId || null,
-          items: filteredItems,
-          storeCycles: legacy.storeCycles?.[cleanStore]
-            ? { [cleanStore]: legacy.storeCycles[cleanStore] }
-            : {}
-        };
-      }
-    }
   } catch (e) {
-    console.warn(`[DealTracker] Could not load cache for ${campaignKey} (${storeId || 'shared'}), starting fresh:`, e.message);
+    console.warn(`[DealTracker] Could not load cache for ${campaignKey} (${storeId || 'unified'}), starting fresh:`, e.message);
   }
   return createEmptyCache();
 }
@@ -86,7 +57,7 @@ function saveCache(cache, campaignKey = 'default', storeId = '') {
   try {
     fs.writeFileSync(filePath, JSON.stringify(cache, null, 2), 'utf8');
   } catch (e) {
-    console.error(`[DealTracker] Error saving cache for ${campaignKey} (${storeId || 'shared'}):`, e.message);
+    console.error(`[DealTracker] Error saving cache for ${campaignKey} (${storeId || 'unified'}):`, e.message);
   }
 }
 
@@ -170,6 +141,14 @@ function getCanonicalItemKey(item) {
     return pack ? `name:${norm}:${pack}` : `name:${norm}`;
   }
   return (item.name || '').trim().toLowerCase() || String(item.skuId || '');
+}
+
+function isBetterOffer(candidate, current) {
+  if (!current) return true;
+  if (candidate.price !== current.price) {
+    return candidate.price < current.price;
+  }
+  return (candidate.discount || 0) > (current.discount || 0);
 }
 
 function isStaticCooldownCandidate(item) {
@@ -330,14 +309,15 @@ function getBrandMaxPriceMatch(item, brandMaxPrices = {}) {
 }
 
 function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', options = {}) {
-  const storeId = options.storeId ? String(options.storeId).trim() : '';
-  const storeName = options.storeName || '';
+  const crossPod = Boolean(options.crossPod);
+  const storeId = crossPod ? '' : (options.storeId ? String(options.storeId).trim() : '');
+  const storeName = crossPod ? '' : (options.storeName || '');
   const cache = loadCache(campaignKey, storeId);
   const alertList = [];
   const refreshCycle = options.refreshCycle || 'daily';
   const resetDay = options.weeklyResetDay !== undefined ? options.weeklyResetDay : 1;
   const weeklyCategories = options.weeklyCategories || [];
-  const storePrefix = storeId ? `${storeId}::` : '';
+  const storePrefix = (!crossPod && storeId) ? `${storeId}::` : '';
 
   const { dateStr, hour, runId, cycleId, dailyCycleId, weeklyCycleId, now } = getIstContext(
     options.overrideDate,
@@ -346,7 +326,7 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     resetDay
   );
 
-  const storeCycleKey = storeId || 'default';
+  const storeCycleKey = crossPod ? 'cross-pod' : (storeId || 'default');
   cache.storeCycles = cache.storeCycles || {};
   const sCycle = cache.storeCycles[storeCycleKey] || {
     lastDate: cache.lastDate,
@@ -363,7 +343,6 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
   const isWeeklyFirstRun = (sCycle.lastWeeklyCycleId !== weeklyCycleId)
     || (!sCycle.lastWeeklyCycleId && sCycle.lastCycleId !== cycleId && refreshCycle === 'weekly');
 
-  const seenInCurrentRun = new Map();
   let totalMetCriteria = 0;
   let discardedByBrandThreshold = 0;
   let discardedByBrandPriceCap = 0;
@@ -387,7 +366,14 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     ...(options.brandMaxPrices || {})
   };
 
+  // Phase 1: Filter qualifying items and group by canonical key (deduplicating across pods in crossPod mode)
+  const groupedDeals = new Map();
+
   for (const item of items) {
+    if (!item || !Number.isFinite(item.price) || item.price <= 0 || !Number.isFinite(item.mrp) || item.mrp <= 0) {
+      continue;
+    }
+
     let threshold = 70;
     const itemMin = (item.minDiscount !== undefined && item.minDiscount !== null)
       ? item.minDiscount
@@ -421,37 +407,54 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
       continue;
     }
 
-    totalMetCriteria++;
-
     const rawItemKey = getCanonicalItemKey(item);
     if (!rawItemKey) continue;
     const itemKey = `${storePrefix}${rawItemKey}`;
 
-    if (seenInCurrentRun.has(itemKey)) {
-      const existingAlert = seenInCurrentRun.get(itemKey);
-      if (item.discount > (existingAlert.discount || 0) || (item.discount === existingAlert.discount && item.price < existingAlert.price)) {
-        existingAlert.price = item.price;
-        existingAlert.mrp = item.mrp;
-        existingAlert.discount = item.discount;
-        existingAlert.name = item.name;
-        existingAlert.itemLink = item.itemLink;
-        existingAlert.searchLink = item.searchLink;
-        existingAlert.productId = item.productId;
-        existingAlert.skuId = item.skuId;
-        existingAlert.parentProductId = item.parentProductId;
-        existingAlert.podId = item.podId;
-        existingAlert.pack = item.pack;
-        if (cache.items[itemKey]) {
-          cache.items[itemKey].price = item.price;
-          cache.items[itemKey].discount = item.discount;
-          if (existingAlert.alertType) {
-            cache.items[itemKey].lastAlertedPrice = item.price;
-            cache.items[itemKey].lastAlertedDiscount = item.discount;
-          }
-        }
-      }
-      continue;
+    const itemStoreId = String(item.storeId || storeId || 'default').trim();
+    const itemStoreName = item.storeName || storeName || (itemStoreId !== 'default' ? `Pod ${itemStoreId}` : 'Instamart');
+
+    if (!groupedDeals.has(itemKey)) {
+      groupedDeals.set(itemKey, {
+        bestItem: { ...item, storeId: itemStoreId, storeName: itemStoreName },
+        podOffers: new Map()
+      });
     }
+
+    const group = groupedDeals.get(itemKey);
+    const enrichedOffer = {
+      ...item,
+      storeId: itemStoreId,
+      storeName: itemStoreName
+    };
+
+    const existingPodOffer = group.podOffers.get(itemStoreId);
+    if (isBetterOffer(enrichedOffer, existingPodOffer)) {
+      group.podOffers.set(itemStoreId, enrichedOffer);
+    }
+
+    if (isBetterOffer(enrichedOffer, group.bestItem)) {
+      group.bestItem = enrichedOffer;
+    }
+  }
+
+  totalMetCriteria = groupedDeals.size;
+
+  // Phase 2: Evaluate cache, cooldowns, and alert eligibility for each deduplicated winner
+  for (const [itemKey, group] of groupedDeals.entries()) {
+    const item = group.bestItem;
+
+    // Build sorted list of other pods that also have this item on deal
+    const otherPods = Array.from(group.podOffers.values())
+      .filter((offer) => offer.storeId !== item.storeId)
+      .sort((a, b) => (a.price - b.price) || (b.discount - a.discount))
+      .map((offer) => ({
+        storeId: offer.storeId,
+        storeName: offer.storeName,
+        price: offer.price,
+        mrp: offer.mrp,
+        discount: offer.discount
+      }));
 
     const isItemWeekly = (weeklyCategories && (
       weeklyCategories.includes(item.category) ||
@@ -463,9 +466,13 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
 
     const prev = cache.items[itemKey];
     const prevAlertedDisc = prev ? (prev.lastAlertedDiscount !== undefined ? prev.lastAlertedDiscount : prev.discount) : null;
+    const prevAlertedPrice = prev ? (prev.lastAlertedPrice !== undefined ? prev.lastAlertedPrice : prev.price) : null;
 
+    const isBetterThanLastAlert = prev && (
+      (prevAlertedPrice !== null && item.price < prevAlertedPrice) ||
+      (prevAlertedDisc !== null && item.discount > prevAlertedDisc)
+    );
     const isDiscountChange = prev && prevAlertedDisc !== null && (item.discount !== prevAlertedDisc);
-    const isPriceDrop = isDiscountChange && (item.discount > prevAlertedDisc);
 
     const alreadyAlertedInCycle = prev && (
       (prev.lastAlertedCycle && prev.lastAlertedCycle === itemCycleId) ||
@@ -481,9 +488,9 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     } else if (!prev || !alreadyAlertedInCycle) {
       shouldAlert = true;
       alertType = 'NEW_DEAL';
-    } else if (isDiscountChange) {
+    } else if (crossPod ? isBetterThanLastAlert : isDiscountChange) {
       shouldAlert = true;
-      alertType = isPriceDrop ? 'PRICE_DROP' : 'DISCOUNT_CHANGE';
+      alertType = isBetterThanLastAlert ? 'PRICE_DROP' : 'DISCOUNT_CHANGE';
     } else {
       shouldAlert = false;
     }
@@ -502,22 +509,23 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     if (shouldAlert) {
       const alertObj = {
         ...item,
-        storeId: storeId || null,
-        storeName: storeName || null,
+        storeId: item.storeId || null,
+        storeName: item.storeName || null,
+        otherPods,
         alertType,
-        prevPrice: prev ? (prev.lastAlertedPrice !== undefined ? prev.lastAlertedPrice : prev.price) : null,
-        prevDiscount: prev ? (prev.lastAlertedDiscount !== undefined ? prev.lastAlertedDiscount : prev.discount) : null,
+        prevPrice: prevAlertedPrice,
+        prevDiscount: prevAlertedDisc,
         campaignKey,
         dealType: item.dealType || campaignKey,
         searchQuery: item.searchQuery || ''
       };
       alertList.push(alertObj);
-      seenInCurrentRun.set(itemKey, alertObj);
 
       cache.items[itemKey] = {
         name: item.name,
-        storeId: storeId || null,
-        storeName: storeName || null,
+        storeId: item.storeId || null,
+        storeName: item.storeName || null,
+        otherPodsCount: otherPods.length,
         category: item.category || '',
         superCategory: item.superCategory || '',
         podId: item.podId || null,
@@ -539,12 +547,12 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
         lastSeen: now
       };
     } else {
-      seenInCurrentRun.set(itemKey, { price: item.price, discount: item.discount, alertType: null });
       if (!cache.items[itemKey]) {
         cache.items[itemKey] = {
           name: item.name,
-          storeId: storeId || null,
-          storeName: storeName || null,
+          storeId: item.storeId || null,
+          storeName: item.storeName || null,
+          otherPodsCount: otherPods.length,
           category: item.category || '',
           superCategory: item.superCategory || '',
           podId: item.podId || null,
@@ -568,16 +576,18 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
         cache.items[itemKey].lastSeenRunId = runId;
         cache.items[itemKey].price = item.price;
         cache.items[itemKey].discount = item.discount;
+        cache.items[itemKey].storeId = item.storeId || cache.items[itemKey].storeId;
+        cache.items[itemKey].storeName = item.storeName || cache.items[itemKey].storeName;
         cache.items[itemKey].lastSeen = now;
       }
     }
   }
 
-  alertList.sort((a, b) => b.discount - a.discount);
+  alertList.sort((a, b) => (b.discount - a.discount) || (a.price - b.price));
 
   const suppressedCount = Math.max(0, totalMetCriteria - alertList.length);
-  const storeLogLabel = storeName ? `${storeName} (${storeId})` : (storeId || 'default');
-  console.log(`[DealTracker:${campaignKey} | ${storeLogLabel}] Scanned: ${items.length} | Meets Criteria: ${totalMetCriteria} | Brand Filtered: ${discardedByBrandThreshold} | Price Capped: ${discardedByBrandPriceCap} | Alerts: ${alertList.length} | Suppressed: ${suppressedCount}`);
+  const logLabel = crossPod ? 'ALL-PODS-MERGED' : (storeName ? `${storeName} (${storeId})` : (storeId || 'default'));
+  console.log(`[DealTracker:${campaignKey} | ${logLabel}] Raw Items: ${items.length} | Unique Qualifying: ${totalMetCriteria} | Brand Filtered: ${discardedByBrandThreshold} | Price Capped: ${discardedByBrandPriceCap} | Alerts: ${alertList.length} | Suppressed: ${suppressedCount}`);
 
   cache.lastDate = dateStr;
   cache.lastRunHour = hour;
@@ -597,11 +607,12 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
   cache.lastRuns = cache.lastRuns || {};
   cache.lastRuns[`${runId}-${storeCycleKey}`] = {
     timestamp: now,
-    storeId: storeId || null,
-    storeName: storeName || null,
+    storeId: crossPod ? 'merged' : (storeId || null),
+    storeName: crossPod ? 'All Pods' : (storeName || null),
     cycleId,
     refreshCycle,
     totalItems: items.length,
+    uniqueQualifying: totalMetCriteria,
     alertsFound: alertList.length,
     suppressedCount
   };
@@ -644,6 +655,8 @@ module.exports = {
   findAlertWorthyDeals,
   getBrandThresholdMatch,
   getBrandMaxPriceMatch,
+  getCanonicalItemKey,
+  normalizeProductName,
   getCachedDeals,
   getIstContext
 };
