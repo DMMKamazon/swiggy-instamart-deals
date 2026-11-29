@@ -24,24 +24,63 @@ function formatDealMessage(deal) {
   return formatCompactItem(deal);
 }
 
+function extractRetryAfterSeconds(err) {
+  const paramRetry = err?.response?.body?.parameters?.retry_after;
+  if (typeof paramRetry === 'number' && paramRetry > 0) {
+    return paramRetry;
+  }
+  const msg = String(err?.message || '');
+  const match = msg.match(/retry after\s+(\d+)/i);
+  if (match) {
+    return parseInt(match[1], 10);
+  }
+  return null;
+}
+
+async function sendMessageWithRetry(bot, chatId, text, options = {}, maxRetries = 4) {
+  for (let attempt = 1; attempt <= maxRetries; attempt++) {
+    try {
+      await bot.sendMessage(chatId, text, options);
+      return true;
+    } catch (err) {
+      const statusCode = err?.response?.statusCode || err?.response?.body?.error_code;
+      const errMsg = String(err?.message || '');
+      const isRateLimit = statusCode === 429 || /429|Too Many Requests|retry after/i.test(errMsg);
+      const isTransientNet = ['ETIMEDOUT', 'ECONNRESET', 'EAI_AGAIN', 'EFATAL'].includes(err?.code);
+
+      if ((isRateLimit || isTransientNet) && attempt < maxRetries) {
+        const retryAfter = extractRetryAfterSeconds(err);
+        const waitSec = retryAfter ? (retryAfter + 1) : (attempt * 4);
+        const jitterMs = 500 + Math.floor(Math.random() * 1200);
+        console.warn(`[Notifier] Telegram ${isRateLimit ? '429 rate limit' : 'network error'} (attempt ${attempt}/${maxRetries}). Waiting ${waitSec}s...`);
+        await sleep(waitSec * 1000 + jitterMs);
+        continue;
+      }
+
+      console.error('[Notifier] Failed to send Telegram message:', errMsg);
+      return false;
+    }
+  }
+  return false;
+}
+
 async function sendDealAlert(bot, chatId, deal) {
   const text = formatCompactItem(deal);
-
-  try {
-    await bot.sendMessage(chatId, text, {
-      parse_mode: 'HTML',
-      disable_web_page_preview: true
-    });
-    return true;
-  } catch (err) {
-    console.error('[Notifier] Failed to send alert for:', deal.name, err.message);
-    return false;
-  }
+  return sendMessageWithRetry(bot, chatId, text, {
+    parse_mode: 'HTML',
+    disable_web_page_preview: true
+  });
 }
 
 async function sendBatchAlerts(bot, chatId, deals, options = {}) {
   if (!deals || !deals.length) return;
   console.log(`[Notifier] Sending ${deals.length} deals in consolidated message(s) to chat ${chatId}…`);
+
+  // Small random stagger so parallel pod runners finishing together don't spike Telegram API
+  const initialStaggerMs = Math.floor(Math.random() * 2500);
+  if (initialStaggerMs > 0) {
+    await sleep(initialStaggerMs);
+  }
 
   const storeTag = options.storeName ? `📍 ${escapeHtml(options.storeName)} • ` : '';
   const timeTag = options.timeString ? ` • ${options.timeString}` : '';
@@ -68,16 +107,12 @@ async function sendBatchAlerts(bot, chatId, deals, options = {}) {
   }
 
   for (let i = 0; i < messages.length; i++) {
-    try {
-      await bot.sendMessage(chatId, messages[i], {
-        parse_mode: 'HTML',
-        disable_web_page_preview: true
-      });
-    } catch (err) {
-      console.error('[Notifier] Failed to send batch message:', err.message);
-    }
+    await sendMessageWithRetry(bot, chatId, messages[i], {
+      parse_mode: 'HTML',
+      disable_web_page_preview: true
+    });
     if (i < messages.length - 1) {
-      await sleep(1000);
+      await sleep(1500);
     }
   }
 }
