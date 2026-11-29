@@ -14,14 +14,23 @@ on:
 
 jobs:
   hunt:
-    name: Worker (${{ matrix.worker }})
+    name: ${{ matrix.store.name }} (${{ matrix.group.id }})
     runs-on: ubuntu-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
-      max-parallel: 5
+      max-parallel: 15
       matrix:
-        worker: [fresh, grocery, treats, munchies, beverages, personal, lifestyle, household, clearance]
+        store:
+          - { id: '1404584', name: 'Home-Pod1' }
+          - { id: '1398755', name: 'Arjunnagar-Pod2' }
+          - { id: '1383383', name: 'Dwarka-Pod3' }
+          - { id: '406774', name: 'Hauzkhasm-Pod4' }
+          - { id: '1402248', name: 'Badarpur-Pod5' }
+        group:
+          - { id: 'essentials', workers: 'fresh,grocery,personal' }
+          - { id: 'snacks', workers: 'treats,munchies,beverages' }
+          - { id: 'home', workers: 'lifestyle,household,clearance' }
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -41,12 +50,12 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: swiggy-telegram-bot/data
-          key: deal-cache-${{ matrix.worker }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: deal-cache-${{ matrix.store.id }}-${{ matrix.group.id }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: |
-            deal-cache-${{ matrix.worker }}-${{ github.run_id }}-
-            deal-cache-${{ matrix.worker }}-
+            deal-cache-${{ matrix.store.id }}-${{ matrix.group.id }}-${{ github.run_id }}-
+            deal-cache-${{ matrix.store.id }}-${{ matrix.group.id }}-
 
-      - name: Run ${{ matrix.worker }} Deal Hunter
+      - name: Run ${{ matrix.store.name }} — ${{ matrix.group.id }}
         working-directory: swiggy-telegram-bot
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
@@ -75,12 +84,12 @@ jobs:
           if [ "$SKIP_SYNC" = "true" ]; then
             EXTRA_FLAGS="--skip-sync"
           fi
-          echo "Executing Deal Hunter Worker: ${{ matrix.worker }}..."
-          node src/cron-runner.js ${{ matrix.worker }} $EXTRA_FLAGS
+          echo "Executing Pod ${{ matrix.store.name }} (${{ matrix.store.id }}) | Group: ${{ matrix.group.id }} [${{ matrix.group.workers }}]..."
+          node src/cron-runner.js "${{ matrix.group.workers }}" --store "${{ matrix.store.id }}" $EXTRA_FLAGS
 
       - name: Save Deal Cache
         uses: actions/cache/save@v4
         if: always()
         with:
           path: swiggy-telegram-bot/data
-          key: deal-cache-${{ matrix.worker }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: deal-cache-${{ matrix.store.id }}-${{ matrix.group.id }}-${{ github.run_id }}-${{ github.run_attempt }}
