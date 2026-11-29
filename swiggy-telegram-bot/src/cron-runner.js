@@ -58,25 +58,58 @@ function resolveStores() {
     });
 }
 
-const stores = resolveStores();
-
-if (stores.length === 0) {
-  console.error('❌ FATAL: No stores configured! Add "stores" in config.json or set SWIGGY_STORE_ID.');
-  process.exit(1);
-}
-
 // Parse command line arguments
 const args = process.argv.slice(2);
-let mode = 'auto';
+let modeArg = 'auto';
 let skipSync = false;
+let storeFilterArg = process.env.SWIGGY_TARGET_STORE || '';
 
 for (let i = 0; i < args.length; i++) {
   const arg = args[i];
   if (arg === '--skip-sync') {
     skipSync = true;
+  } else if (arg === '--store' && args[i + 1]) {
+    storeFilterArg = String(args[++i]).trim();
+  } else if (arg.startsWith('--store=')) {
+    storeFilterArg = arg.slice('--store='.length).trim();
   } else if (!arg.startsWith('--')) {
-    mode = arg.toLowerCase();
+    modeArg = arg.toLowerCase();
   }
+}
+
+const allConfiguredStores = resolveStores();
+let stores = allConfiguredStores;
+
+if (storeFilterArg) {
+  const requestedIds = storeFilterArg
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  const matched = [];
+  for (const req of requestedIds) {
+    const found = allConfiguredStores.find(
+      (s) => s.sid === req || s.name.toLowerCase() === req.toLowerCase()
+    );
+    if (found) {
+      matched.push(found);
+    } else if (/^\d{4,}$/.test(req)) {
+      matched.push({
+        name: `Store (${req})`,
+        sid: req,
+        pid: req,
+        secid: ''
+      });
+    } else {
+      console.warn(`[CronRunner] Requested store "${req}" not found in config.`);
+    }
+  }
+  stores = matched;
+}
+
+if (stores.length === 0) {
+  console.error('❌ FATAL: No stores configured or matched! Check "stores" in config.json or --store flag.');
+  process.exit(1);
 }
 
 async function syncToHourMark(skip = false, targetBufferSecs = 30) {
@@ -190,8 +223,55 @@ async function runSubcategoryCampaign(campaignKey, campaignCfg, options = {}) {
   }
 }
 
+function resolveWorkerFlags(modeString, isWithinHours) {
+  const flags = {
+    fresh: false,
+    grocery: false,
+    treats: false,
+    munchies: false,
+    beverages: false,
+    personal: false,
+    lifestyle: false,
+    household: false,
+    clearance: false,
+    noice: false
+  };
+
+  const tokens = String(modeString || 'auto')
+    .split(',')
+    .map((t) => t.trim().toLowerCase())
+    .filter(Boolean);
+
+  for (const token of tokens) {
+    if (token === 'fresh' || token === 'produce') flags.fresh = true;
+    else if (token === 'grocery' || token === 'staples') flags.grocery = true;
+    else if (token === 'essentials' || token === 'keywords' || token === 'aisles') {
+      flags.fresh = true;
+      flags.grocery = true;
+    } else if (token === 'treats' || token === 'sweets') flags.treats = true;
+    else if (token === 'munchies' || token === 'snacks') flags.munchies = true;
+    else if (token === 'beverages' || token === 'drinks' || token === 'juices') flags.beverages = true;
+    else if (token === 'personal' || token === 'personalcare') flags.personal = true;
+    else if (token === 'lifestyle' || token === 'baby') flags.lifestyle = true;
+    else if (token === 'household' || token === 'cleaning') flags.household = true;
+    else if (token === 'clearance') flags.clearance = true;
+    else if (token === 'noice') flags.noice = true;
+    else if (token === 'group1' || token === 'g1') {
+      flags.fresh = flags.grocery = flags.personal = true;
+    } else if (token === 'group2' || token === 'g2') {
+      flags.treats = flags.munchies = flags.beverages = true;
+    } else if (token === 'group3' || token === 'g3') {
+      flags.lifestyle = flags.household = flags.clearance = true;
+    } else if (token === 'auto' && isWithinHours) {
+      flags.fresh = flags.grocery = flags.treats = flags.munchies = flags.beverages = flags.personal = flags.lifestyle = flags.household = flags.clearance = true;
+    }
+  }
+
+  return flags;
+}
+
 async function main() {
-  console.log(`[CronRunner] Mode: ${mode.toUpperCase()} | Tracking ${stores.length} Store(s): ${stores.map(s => `${s.name} [${s.sid}]`).join(', ')}`);
+  console.log(`[CronRunner] Mode: ${modeArg.toUpperCase()} | Tracking ${stores.length} Store(s): ${stores.map((s) => `${s.name} [${s.sid}]`).join(', ')}`);
   const brandCount = Object.keys(config.brandThresholds || {}).length;
   if (brandCount > 0) {
     console.log(`[CronRunner] 🏷️ Brand Threshold Filter Active (${brandCount} brand rules loaded).`);
@@ -228,32 +308,7 @@ async function main() {
     process.exit(0);
   }
 
-  let runFresh = false;
-  let runGrocery = false;
-  let runTreats = false;
-  let runMunchies = false;
-  let runBeverages = false;
-  let runPersonal = false;
-  let runLifestyle = false;
-  let runHousehold = false;
-  let runClearance = false;
-  let runNoice = false;
-
-  if (mode === 'fresh' || mode === 'produce') runFresh = true;
-  else if (mode === 'grocery' || mode === 'staples') runGrocery = true;
-  else if (mode === 'essentials' || mode === 'keywords' || mode === 'aisles') { runFresh = true; runGrocery = true; }
-  else if (mode === 'treats' || mode === 'sweets') runTreats = true;
-  else if (mode === 'munchies' || mode === 'snacks') runMunchies = true;
-  else if (mode === 'lifestyle' || mode === 'baby') runLifestyle = true;
-  else if (mode === 'household' || mode === 'cleaning') runHousehold = true;
-  else if (mode === 'clearance') runClearance = true;
-  else if (mode === 'beverages' || mode === 'drinks' || mode === 'juices') runBeverages = true;
-  else if (mode === 'personal' || mode === 'personalcare') runPersonal = true;
-  else if (mode === 'noice') runNoice = true;
-  else if (isWithinHours) {
-    runFresh = runGrocery = runTreats = runMunchies = runBeverages = runPersonal = runLifestyle = runHousehold = runClearance = true;
-  }
-
+  const flags = resolveWorkerFlags(modeArg, isWithinHours);
   const user = chatId ? getUser(chatId, stores[0]) : null;
   const userDiscounts = user?.workerDiscounts || {};
   const campaigns = config.campaigns || {};
@@ -265,113 +320,123 @@ async function main() {
     console.log(`🏪 Location ${sIdx + 1}/${stores.length}: ${activeStore.name} (Pod: ${activeStore.sid})`);
     console.log(`====================================================`);
 
-    if (runFresh) {
+    const tasks = [];
+
+    if (flags.fresh) {
       const cfg = campaigns.fresh || campaigns.essentials || {};
       const envVal = process.env.FRESH_MIN_DISCOUNT || process.env.ESSENTIALS_MIN_DISCOUNT;
       const userVal = userDiscounts.fresh || userDiscounts.essentials;
-      const threshold = parseInt(envVal || userVal, 10) || cfg.minDiscount || 60;
-      const ok = await runSubcategoryCampaign('fresh', cfg, {
-        bot, chatId, storeConfig: activeStore, threshold, forceThreshold: Boolean(envVal || userVal), timeString
-      });
-      if (!ok) anyWorkerFailed = true;
+      tasks.push(() => runSubcategoryCampaign('fresh', cfg, {
+        bot, chatId, storeConfig: activeStore,
+        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 60,
+        forceThreshold: Boolean(envVal || userVal),
+        timeString
+      }));
     }
 
-    if (runGrocery) {
+    if (flags.grocery) {
       const cfg = campaigns.grocery || campaigns.essentials || {};
       const envVal = process.env.GROCERY_MIN_DISCOUNT || process.env.ESSENTIALS_MIN_DISCOUNT;
       const userVal = userDiscounts.grocery || userDiscounts.essentials;
-      const threshold = parseInt(envVal || userVal, 10) || cfg.minDiscount || 60;
-      const ok = await runSubcategoryCampaign('grocery', cfg, {
-        bot, chatId, storeConfig: activeStore, threshold, forceThreshold: Boolean(envVal || userVal), timeString
-      });
-      if (!ok) anyWorkerFailed = true;
+      tasks.push(() => runSubcategoryCampaign('grocery', cfg, {
+        bot, chatId, storeConfig: activeStore,
+        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 60,
+        forceThreshold: Boolean(envVal || userVal),
+        timeString
+      }));
     }
 
-    if (runTreats) {
+    if (flags.treats) {
       const cfg = campaigns.treats || {};
       const envVal = process.env.TREATS_MIN_DISCOUNT;
       const userVal = userDiscounts.treats;
-      const threshold = parseInt(envVal || userVal, 10) || cfg.minDiscount || 70;
-      const ok = await runSubcategoryCampaign('treats', cfg, {
-        bot, chatId, storeConfig: activeStore, threshold, forceThreshold: Boolean(envVal || userVal), timeString
-      });
-      if (!ok) anyWorkerFailed = true;
+      tasks.push(() => runSubcategoryCampaign('treats', cfg, {
+        bot, chatId, storeConfig: activeStore,
+        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 70,
+        forceThreshold: Boolean(envVal || userVal),
+        timeString
+      }));
     }
 
-    if (runMunchies) {
+    if (flags.munchies) {
       const cfg = campaigns.munchies || campaigns.treats || {};
       const envVal = process.env.MUNCHIES_MIN_DISCOUNT || process.env.TREATS_MIN_DISCOUNT;
       const userVal = userDiscounts.munchies;
-      const threshold = parseInt(envVal || userVal, 10) || cfg.minDiscount || 70;
-      const ok = await runSubcategoryCampaign('munchies', cfg, {
-        bot, chatId, storeConfig: activeStore, threshold, forceThreshold: Boolean(envVal || userVal), timeString
-      });
-      if (!ok) anyWorkerFailed = true;
+      tasks.push(() => runSubcategoryCampaign('munchies', cfg, {
+        bot, chatId, storeConfig: activeStore,
+        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 70,
+        forceThreshold: Boolean(envVal || userVal),
+        timeString
+      }));
     }
 
-    if (runBeverages) {
+    if (flags.beverages) {
       const cfg = campaigns.beverages || {};
       const envVal = process.env.BEVERAGES_MIN_DISCOUNT;
       const userVal = userDiscounts.beverages;
-      const threshold = parseInt(envVal || userVal, 10) || cfg.minDiscount || 70;
-      const ok = await runSubcategoryCampaign('beverages', cfg, {
-        bot, chatId, storeConfig: activeStore, threshold, forceThreshold: Boolean(envVal || userVal), timeString
-      });
-      if (!ok) anyWorkerFailed = true;
+      tasks.push(() => runSubcategoryCampaign('beverages', cfg, {
+        bot, chatId, storeConfig: activeStore,
+        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 70,
+        forceThreshold: Boolean(envVal || userVal),
+        timeString
+      }));
     }
 
-    if (runPersonal) {
+    if (flags.personal) {
       const cfg = campaigns.personalCare || campaigns.personal || {};
       const envVal = process.env.PERSONAL_MIN_DISCOUNT || process.env.PERSONALCARE_MIN_DISCOUNT;
       const userVal = userDiscounts.personalCare || userDiscounts.personal;
-      const threshold = parseInt(envVal || userVal, 10) || cfg.minDiscount || 70;
-      const ok = await runSubcategoryCampaign('personalCare', cfg, {
-        bot, chatId, storeConfig: activeStore, threshold, forceThreshold: Boolean(envVal || userVal), timeString
-      });
-      if (!ok) anyWorkerFailed = true;
+      tasks.push(() => runSubcategoryCampaign('personalCare', cfg, {
+        bot, chatId, storeConfig: activeStore,
+        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 70,
+        forceThreshold: Boolean(envVal || userVal),
+        timeString
+      }));
     }
 
-    if (runLifestyle) {
+    if (flags.lifestyle) {
       const cfg = campaigns.lifestyle || {};
       const envVal = process.env.LIFESTYLE_MIN_DISCOUNT;
       const userVal = userDiscounts.lifestyle;
-      const threshold = parseInt(envVal || userVal, 10) || cfg.minDiscount || 85;
-      const ok = await runSubcategoryCampaign('lifestyle', cfg, {
-        bot, chatId, storeConfig: activeStore, threshold, forceThreshold: Boolean(envVal || userVal), timeString
-      });
-      if (!ok) anyWorkerFailed = true;
+      tasks.push(() => runSubcategoryCampaign('lifestyle', cfg, {
+        bot, chatId, storeConfig: activeStore,
+        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 85,
+        forceThreshold: Boolean(envVal || userVal),
+        timeString
+      }));
     }
 
-    if (runHousehold) {
+    if (flags.household) {
       const cfg = campaigns.household || campaigns.cleaning || {};
       const envVal = process.env.HOUSEHOLD_MIN_DISCOUNT || process.env.CLEANING_MIN_DISCOUNT;
       const userVal = userDiscounts.household;
-      const threshold = parseInt(envVal || userVal, 10) || cfg.minDiscount || 70;
-      const ok = await runSubcategoryCampaign('household', cfg, {
-        bot, chatId, storeConfig: activeStore, threshold, forceThreshold: Boolean(envVal || userVal), timeString
-      });
-      if (!ok) anyWorkerFailed = true;
+      tasks.push(() => runSubcategoryCampaign('household', cfg, {
+        bot, chatId, storeConfig: activeStore,
+        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 70,
+        forceThreshold: Boolean(envVal || userVal),
+        timeString
+      }));
     }
 
-    if (runClearance) {
+    if (flags.clearance) {
       const cfg = campaigns.clearance || {};
       const envVal = process.env.CLEARANCE_MIN_DISCOUNT;
       const userVal = userDiscounts.clearance;
-      const threshold = parseInt(envVal || userVal, 10) || cfg.minDiscount || 89;
-      const ok = await runSubcategoryCampaign('clearance', cfg, {
-        bot, chatId, storeConfig: activeStore, threshold, forceThreshold: Boolean(envVal || userVal), timeString
-      });
-      if (!ok) anyWorkerFailed = true;
+      tasks.push(() => runSubcategoryCampaign('clearance', cfg, {
+        bot, chatId, storeConfig: activeStore,
+        threshold: parseInt(envVal || userVal, 10) || cfg.minDiscount || 89,
+        forceThreshold: Boolean(envVal || userVal),
+        timeString
+      }));
     }
 
-    if (runNoice) {
+    if (flags.noice) {
       const cfg = campaigns.noice || {};
       const noiceThreshold = parseInt(process.env.NOICE_MIN_DISCOUNT, 10) || cfg.minDiscount || minDiscount || 50;
-      try {
-        const items = await fetchNoiceDeals(activeStore);
-        if (!items || items.length === 0) {
-          anyWorkerFailed = true;
-        } else {
+      tasks.push(async () => {
+        try {
+          const items = await fetchNoiceDeals(activeStore);
+          if (!items || items.length === 0) return false;
           const alerts = findAlertWorthyDeals(items, noiceThreshold, 'noice', {
             storeId: activeStore.sid,
             storeName: activeStore.name,
@@ -385,14 +450,25 @@ async function main() {
               storeName: activeStore.name
             });
           }
+          return true;
+        } catch (e) {
+          console.error(`[NOICE | ${activeStore.name}] Error:`, e.message);
+          return false;
         }
-      } catch (e) {
-        console.error(`[NOICE | ${activeStore.name}] Error:`, e.message);
-        anyWorkerFailed = true;
+      });
+    }
+
+    for (let tIdx = 0; tIdx < tasks.length; tIdx++) {
+      const ok = await tasks[tIdx]();
+      if (!ok) anyWorkerFailed = true;
+
+      // Brief pause between campaigns on the same runner IP
+      if (tIdx < tasks.length - 1) {
+        await sleep(2500);
       }
     }
 
-    // Brief cooldown between store pods to avoid CloudFront WAF rate limits
+    // Brief cooldown between store pods when running multiple stores locally
     if (sIdx < stores.length - 1) {
       console.log(`[CronRunner] Cooling down 3s before next store pod...`);
       await sleep(3000);
@@ -400,11 +476,11 @@ async function main() {
   }
 
   if (anyWorkerFailed) {
-    console.error('\n[CronRunner] One or more store scans failed. Exiting with code 1 for auto-retry.');
+    console.error('\n[CronRunner] One or more campaign scans failed. Exiting with code 1 for auto-retry.');
     process.exit(1);
   }
 
-  console.log('\n[CronRunner] All 5 store scans finished successfully.');
+  console.log(`\n[CronRunner] All ${stores.length} store scan(s) finished successfully.`);
 }
 
 main().catch((err) => {
