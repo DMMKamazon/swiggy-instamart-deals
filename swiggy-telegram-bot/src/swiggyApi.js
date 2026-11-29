@@ -36,21 +36,131 @@ function findBrowserExecutable() {
   return null;
 }
 
+function isFalsyFlag(val) {
+  return val === false || val === 0 || val === '0' || val === 'false';
+}
+
+function isTruthyFlag(val) {
+  return val === true || val === 1 || val === '1' || val === 'true';
+}
+
+function isMarkedUnavailable(obj) {
+  if (!obj || typeof obj !== 'object') return false;
+
+  // 1. Direct stock / availability flags
+  if (
+    isFalsyFlag(obj.inStock) ||
+    isFalsyFlag(obj.in_stock) ||
+    isFalsyFlag(obj.isAvail) ||
+    isFalsyFlag(obj.is_avail) ||
+    isFalsyFlag(obj.avail) ||
+    isFalsyFlag(obj.available) ||
+    isFalsyFlag(obj.isAvailable)
+  ) {
+    return true;
+  }
+
+  if (
+    isTruthyFlag(obj.outOfStock) ||
+    isTruthyFlag(obj.out_of_stock) ||
+    isTruthyFlag(obj.isOutOfStock) ||
+    isTruthyFlag(obj.is_out_of_stock) ||
+    isTruthyFlag(obj.soldOut) ||
+    isTruthyFlag(obj.isSoldOut)
+  ) {
+    return true;
+  }
+
+  // 2. Nested inventory object checks (protobuf-safe when total is omitted/0 while inStock === true)
+  const inv = obj.inventory;
+  if (inv && typeof inv === 'object') {
+    if (isFalsyFlag(inv.inStock) || isFalsyFlag(inv.in_stock)) {
+      return true;
+    }
+    if (isTruthyFlag(inv.outOfStock) || isTruthyFlag(inv.out_of_stock) || isTruthyFlag(inv.soldOut)) {
+      return true;
+    }
+
+    const total = typeof inv.total === 'number' ? inv.total : null;
+    const remaining = typeof inv.remaining === 'number' ? inv.remaining : null;
+    const quantity = typeof inv.quantity === 'number' ? inv.quantity : null;
+
+    if ((total !== null && total < 0) || (remaining !== null && remaining < 0) || (quantity !== null && quantity < 0)) {
+      return true;
+    }
+    if (remaining === 0 && total !== null && total > 0) {
+      return true;
+    }
+    if (inv.inStock !== true && (total === 0 || remaining === 0 || quantity === 0)) {
+      return true;
+    }
+  }
+
+  // 3. Zero allowed cart quantity means item cannot be added to cart
+  const cartQty =
+    obj.cartAllowedQuantity?.total ??
+    obj.cart_allowed_quantity?.total ??
+    obj.maxAllowedQuantity ??
+    obj.max_allowed_quantity;
+  if (typeof cartQty === 'number' && cartQty <= 0) {
+    return true;
+  }
+
+  // 4. Status / CTA text indicating unavailability
+  const statusText = [
+    obj.availability,
+    obj.productStatus,
+    obj.inventoryStatus,
+    obj.stockStatus,
+    obj.statusText,
+    obj.cta?.text,
+    obj.cta?.label
+  ]
+    .filter((s) => typeof s === 'string' && s.trim())
+    .join(' ');
+
+  if (/\b(out[_\s-]*of[_\s-]*stock|sold[_\s-]*out|currently\s+unavailable|unavailable|oos|notify\s+me)\b/i.test(statusText)) {
+    return true;
+  }
+
+  // 5. Badges indicating OOS / Sold Out
+  if (
+    Array.isArray(obj.badges) &&
+    obj.badges.some((b) => /\b(out[_\s-]*of[_\s-]*stock|sold[_\s-]*out|oos|unavailable)\b/i.test(String(b?.type || b?.text || b?.title || '')))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 function extractVariations(node, out, parentInfo = {}) {
   if (!node || typeof node !== 'object') return;
 
-  // 1. Skip promotional InlineBanners and Sold-Out OOS widgets
-  const cardType = node['@type'] || '';
+  // 1. Skip promotional InlineBanners, Sponsored Ads, and Sold-Out OOS widgets
+  const cardType = String(node['@type'] || '');
   if (
     cardType.includes('InlineBanner') ||
     cardType.includes('OOSItemCollectionCard') ||
+    /OOS|OutOfStock/i.test(cardType) ||
     node.adTag === 'SPONSORED'
   ) {
     return;
   }
 
-  // 2. Skip individual sponsored ad products in search/category grids
+  // 2. Skip entire Out-of-Stock / Currently Unavailable carousel sections
+  const sectionTitle = String(node.header?.title || node.widgetHeader?.title || '').trim();
+  if (/^(out of stock|currently unavailable|sold out)/i.test(sectionTitle)) {
+    return;
+  }
+
+  // 3. Skip individual sponsored ad products in search/category grids
   if (Array.isArray(node.badges) && node.badges.some((b) => b?.type === 'BADGE_TYPE_AD')) {
+    return;
+  }
+
+  // 4. Skip parent product objects marked out of stock before descending into variations
+  if ((node.variations || node.displayName) && isMarkedUnavailable(node)) {
     return;
   }
 
@@ -62,12 +172,14 @@ function extractVariations(node, out, parentInfo = {}) {
 
   if (node.variations && Array.isArray(node.variations)) {
     for (const v of node.variations) {
+      if (isMarkedUnavailable(v)) continue;
       if (currentParent.parentProductId) v.parentProductId = currentParent.parentProductId;
       if (currentParent.productId) v.productId = currentParent.productId;
       if (currentParent.displayName) v.parentDisplayName = currentParent.displayName;
       out.push(v);
     }
   } else if (node.displayName && (node.price || node.offerPrice)) {
+    if (isMarkedUnavailable(node)) return;
     if (currentParent.parentProductId) node.parentProductId = currentParent.parentProductId;
     if (currentParent.productId) node.productId = currentParent.productId;
     out.push(node);
@@ -76,7 +188,7 @@ function extractVariations(node, out, parentInfo = {}) {
   }
 }
 
-function parseItemsFromData(data) {
+function parseItemsFromData(data, storeConfig = null) {
   if (!data?.data) return [];
   const rawList = [];
   extractVariations(data.data, rawList);
@@ -86,7 +198,8 @@ function parseItemsFromData(data) {
   const seenSkus = new Set();
 
   for (const v of rawList) {
-    if (v.inventory?.inStock === false) continue;
+    if (isMarkedUnavailable(v)) continue;
+
     const name = v.displayName;
     if (!name) continue;
 
@@ -97,7 +210,13 @@ function parseItemsFromData(data) {
 
     const mrp = parseFloat(v.price?.mrp?.units || v.price?.mrp || 0);
     const price = parseFloat(v.price?.offerPrice?.units || v.price?.offerPrice || 0);
-    const discount = mrp > 0 ? ((mrp - price) / mrp) * 100 : 0;
+
+    // Guard against OOS/corrupt entries returning ₹0 price or invalid MRP
+    if (!Number.isFinite(mrp) || !Number.isFinite(price) || mrp <= 0 || price <= 0 || price > mrp) {
+      continue;
+    }
+
+    const discount = ((mrp - price) / mrp) * 100;
     const roundedDiscount = Math.round(discount);
 
     const parentProductId = v.parentProductId || null;
@@ -119,6 +238,8 @@ function parseItemsFromData(data) {
       name,
       parentProductId,
       podId: v.podId ? String(v.podId) : null,
+      storeId: storeConfig?.sid ? String(storeConfig.sid) : null,
+      storeName: storeConfig?.name || null,
       brand: v.brandName || v.brand || 'Instamart',
       pack: v.quantityDescription || '',
       price,
@@ -273,7 +394,7 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
             const url = `https://instamart.in/api/instamart/collection/items?collectionId=${coll.id}&isMonetised=true&storeId=${sid}&primaryStoreId=${pid}&secondaryStoreId=${secid}&offset=${offset}&serviceLine=INSTAMART`;
             try {
               const res = await fetch(url, {
-                headers: { 'accept': '*/*', 'content-type': 'application/json', 'matcher': makeMatcher(), 'x-build-version': '2.393.0' },
+                headers: makeHeaders(),
                 credentials: 'include'
               });
               if (res.status === 200) {
@@ -308,7 +429,7 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
             const url = `https://instamart.in/api/instamart/collection/items?collectionId=${item.coll.id}&isMonetised=true&storeId=${sid}&primaryStoreId=${pid}&secondaryStoreId=${secid}&offset=${item.offset}&serviceLine=INSTAMART`;
             try {
               const res = await fetch(url, {
-                headers: { 'accept': '*/*', 'content-type': 'application/json', 'matcher': makeMatcher(), 'x-build-version': '2.393.0' },
+                headers: makeHeaders(),
                 credentials: 'include'
               });
               if (res.status === 200) {
@@ -333,7 +454,7 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
           const url = `https://instamart.in/api/instamart/collection/items?collectionId=397320&isMonetised=true&storeId=${sid}&primaryStoreId=${pid}&secondaryStoreId=${secid}&offset=${offset}&serviceLine=INSTAMART`;
           try {
             const res = await fetch(url, {
-              headers: { 'accept': '*/*', 'content-type': 'application/json', 'matcher': makeMatcher(), 'x-build-version': '2.393.0' },
+              headers: makeHeaders(),
               credentials: 'include'
             });
             if (res.status !== 200) break;
@@ -359,7 +480,7 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
         const cat = opt.categoryObj;
         const catUrl = `https://instamart.in/api/instamart/category-listing/v2?categoryName=${encodeURIComponent(cat.name)}&taxonomyType=${encodeURIComponent(cat.tType)}&offset=0&storeId=${sid}&primaryStoreId=${pid}&secondaryStoreId=${secid}`;
         const catRes = await fetch(catUrl, {
-          headers: { 'accept': '*/*', 'content-type': 'application/json', 'matcher': makeMatcher(), 'x-build-version': '2.393.0' },
+          headers: makeHeaders(),
           credentials: 'include'
         });
         const catJson = await catRes.json();
@@ -392,15 +513,15 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
             filterName: sub.name,
             filterId: sub.id,
             taxonomyType: cat.tType,
-            items_offset: "0",
+            items_offset: '0',
             facets: [],
-            sortAttribute: "discountPercentHighToLow"
+            sortAttribute: 'discountPercentHighToLow'
           };
 
           try {
             const fRes = await fetch(filterUrl, {
               method: 'POST',
-              headers: { 'accept': '*/*', 'content-type': 'application/json', 'matcher': makeMatcher(), 'x-build-version': '2.393.0' },
+              headers: makeHeaders(),
               body: JSON.stringify(body),
               credentials: 'include'
             });
@@ -465,7 +586,6 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
                 sawThrottle = true;
                 await pSleep((res.status === 429 ? 3000 : 2000) + Math.random() * 1200);
               }
-              // Pause Pass 1 early on consecutive blocks so Pass 2 can recover after cooldown
               if (consecutiveFails >= 5 && i < entries.length - 1) {
                 for (let j = i + 1; j < entries.length; j++) {
                   failed.push(entries[j]);
@@ -589,7 +709,7 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
             try {
               const res = await fetch(searchUrl, {
                 method: 'POST',
-                headers: { 'accept': '*/*', 'content-type': 'application/json', 'matcher': makeMatcher(), 'x-build-version': '2.393.0' },
+                headers: makeHeaders(),
                 body: JSON.stringify(searchBody),
                 credentials: 'include'
               });
@@ -600,6 +720,7 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
                   const varList = [];
                   const findVars = (node) => {
                     if (!node || typeof node !== 'object') return;
+                    if (node.inStock === false || node.inStock === 0 || node.isAvail === false || node.outOfStock === true) return;
                     if (node.variations && Array.isArray(node.variations)) {
                       varList.push(...node.variations);
                     } else if (node.displayName && (node.price || node.offerPrice)) {
@@ -617,17 +738,23 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
 
                   let maxDisc = 0;
                   for (const v of varList) {
-                    if (v.inventory?.inStock === false) continue;
-                    const m = parseFloat(v.price?.mrp?.units || v.price?.mrp || 0);
-                    const p = parseFloat(v.price?.offerPrice?.units || v.price?.offerPrice || 0);
-                    const d = m > 0 ? ((m - p) / m) * 100 : 0;
+                    if (
+                      v.inStock === false || v.inStock === 0 ||
+                      v.inventory?.inStock === false || v.inventory?.inStock === 0 ||
+                      v.outOfStock === true
+                    ) {
+                      continue;
+                    }
+                    const mVal = parseFloat(v.price?.mrp?.units || v.price?.mrp || 0);
+                    const pVal = parseFloat(v.price?.offerPrice?.units || v.price?.offerPrice || 0);
+                    if (mVal <= 0 || pVal <= 0 || pVal > mVal) continue;
+                    const d = ((mVal - pVal) / mVal) * 100;
                     if (d > maxDisc) maxDisc = d;
                   }
 
                   json._meta = { query: item.query, dealType: item.type, threshold: item.threshold };
                   rawPages.push(json);
 
-                  // Early exit: if highest discount is below the threshold, no need for next page
                   if (maxDisc < item.threshold) {
                     keepPaging = false;
                   } else {
@@ -691,7 +818,7 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
     const resultMap = new Map();
     for (const pageJson of scrapedData.rawPages || []) {
       const meta = pageJson._meta || {};
-      const items = parseItemsFromData(pageJson);
+      const items = parseItemsFromData(pageJson, storeConfig);
       for (const item of items) {
         if (meta.category) item.category = meta.category;
         if (meta.subCategory) item.subCategory = meta.subCategory;
@@ -703,7 +830,7 @@ async function scrapeWithBrowser(mode, storeConfig, options = {}) {
 
         const dedupKey = `${item.name}__${item.pack || item.skuId || ''}`;
         const existing = resultMap.get(dedupKey);
-        if (!existing || item.discount > existing.discount || (item.discount === existing.discount && item.price < existing.price)) {
+        if (!existing || item.price < existing.price || (item.price === existing.price && item.discount > existing.discount)) {
           resultMap.set(dedupKey, item);
         }
       }
@@ -735,14 +862,14 @@ async function fetchNoiceDealsDirect(storeConfig) {
       const json = await apiRequestSafe(url, 'GET');
       if (!json?.data) break;
 
-      const pageItems = parseItemsFromData(json);
+      const pageItems = parseItemsFromData(json, storeConfig);
       for (const item of pageItems) {
         item.category = 'The NOICE Store';
         item.subCategory = coll.name;
         item.dealType = 'noice';
         const dedupKey = `${item.name}__${item.pack || item.skuId || ''}`;
         const existing = resultMap.get(dedupKey);
-        if (!existing || item.discount > existing.discount || (item.discount === existing.discount && item.price < existing.price)) {
+        if (!existing || item.price < existing.price || (item.price === existing.price && item.discount > existing.discount)) {
           resultMap.set(dedupKey, item);
         }
       }
@@ -788,7 +915,6 @@ async function apiRequestSafe(url, method = 'GET', body = null, retry = 0) {
 
     if (isRateLimited) {
       if (isCloudfrontRateLimited) {
-        // CloudFront 0-byte response or WAF challenge requires valid cookie / browser session
         console.warn('[SwiggyAPI] CloudFront challenge detected (0-byte response). Skipping retry.');
         return null;
       }
@@ -869,7 +995,7 @@ async function fetchKeywordDealsDirect(storeConfig, keywordItems) {
       const json = await apiRequestSafe(searchUrl, 'POST', searchBody);
       if (!json?.data) break;
 
-      const pageItems = parseItemsFromData(json);
+      const pageItems = parseItemsFromData(json, storeConfig);
       if (!pageItems.length) break;
 
       let maxDisc = 0;
@@ -881,7 +1007,7 @@ async function fetchKeywordDealsDirect(storeConfig, keywordItems) {
 
         const dedupKey = `${pi.name}__${pi.pack || pi.skuId || ''}`;
         const existing = resultMap.get(dedupKey);
-        if (!existing || pi.discount > existing.discount || (pi.discount === existing.discount && pi.price < existing.price)) {
+        if (!existing || pi.price < existing.price || (pi.price === existing.price && pi.discount > existing.discount)) {
           resultMap.set(dedupKey, pi);
         }
       }
@@ -963,7 +1089,7 @@ async function fetchEssentialAisleDealsDirect(storeConfig, options = {}) {
     const json = await apiRequestSafe(filterUrl, 'POST', body);
     if (json?.data) {
       consecutiveBlocks = 0;
-      const items = parseItemsFromData(json);
+      const items = parseItemsFromData(json, storeConfig);
       for (const it of items) {
         it.category = item.category;
         it.subCategory = item.name;
@@ -975,7 +1101,7 @@ async function fetchEssentialAisleDealsDirect(storeConfig, options = {}) {
 
         const dedupKey = `${it.name}__${it.pack || it.skuId || ''}`;
         const existing = resultMap.get(dedupKey);
-        if (!existing || it.discount > existing.discount || (it.discount === existing.discount && it.price < existing.price)) {
+        if (!existing || it.price < existing.price || (it.price === existing.price && it.discount > existing.discount)) {
           resultMap.set(dedupKey, it);
         }
       }
@@ -1015,7 +1141,7 @@ async function fetchEssentialAisleDealsDirect(storeConfig, options = {}) {
 
       const json = await apiRequestSafe(searchUrl, 'POST', searchBody);
       if (json?.data) {
-        const items = parseItemsFromData(json);
+        const items = parseItemsFromData(json, storeConfig);
         for (const it of items) {
           it.dealType = dealType;
           if (kwThreshold) {
@@ -1025,7 +1151,7 @@ async function fetchEssentialAisleDealsDirect(storeConfig, options = {}) {
           it.searchQuery = queryStr;
           const dedupKey = `${it.name}__${it.pack || it.skuId || ''}`;
           const existing = resultMap.get(dedupKey);
-          if (!existing || it.discount > existing.discount || (it.discount === existing.discount && it.price < existing.price)) {
+          if (!existing || it.price < existing.price || (it.price === existing.price && it.discount > existing.discount)) {
             resultMap.set(dedupKey, it);
           }
         }
@@ -1036,7 +1162,7 @@ async function fetchEssentialAisleDealsDirect(storeConfig, options = {}) {
 
   const allItems = Array.from(resultMap.values());
   allItems.sort((a, b) => b.discount - a.discount);
-  console.log(`[SwiggyAPI] Scraped ${allItems.length} unique items across ${subcategories.length} ${campaignName} and ${searchKeywords.length} keywords.`);
+  console.log(`[SwiggyAPI] Scraped ${allItems.length} unique in-stock items across ${subcategories.length} ${campaignName} and ${searchKeywords.length} keywords.`);
   return allItems;
 }
 
@@ -1054,7 +1180,6 @@ async function fetchEssentialAisleDeals(storeConfig, options = {}) {
     if (directItems && directItems.length > 0) {
       return directItems;
     }
-    // If direct fetch returned 0 items due to CloudFront WAF challenge and a browser is available, fallback to browser
     if (canUseBrowser) {
       console.warn(`[SwiggyAPI] Direct HTTP fetch yielded 0 items (CloudFront WAF challenge). Automatically falling back to headless browser…`);
     } else {
@@ -1082,6 +1207,7 @@ async function fetchEssentialAisleDeals(storeConfig, options = {}) {
 
 module.exports = {
   INSTAMART_CATEGORIES,
+  isMarkedUnavailable,
   apiRequestSafe,
   fetchNoiceDeals,
   fetchWednesdayBazaarDeals,
