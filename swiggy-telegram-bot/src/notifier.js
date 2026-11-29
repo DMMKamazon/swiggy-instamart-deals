@@ -8,15 +8,44 @@ function escapeHtml(text) {
     .replace(/"/g, '&quot;');
 }
 
+function shortStoreName(name) {
+  return String(name || '')
+    .replace(/\s*\(Pod\s*\d+\)\s*$/i, '')
+    .trim();
+}
+
+function formatLocationLine(deal) {
+  const bestStore = deal.storeName ? escapeHtml(deal.storeName) : '';
+  const otherPods = Array.isArray(deal.otherPods) ? deal.otherPods : [];
+
+  if (!bestStore && otherPods.length === 0) {
+    return '';
+  }
+
+  if (otherPods.length > 0) {
+    const othersText = otherPods
+      .map((p) => {
+        const label = escapeHtml(shortStoreName(p.storeName || p.storeId || 'Other Pod'));
+        return `${label} ₹${p.price} (${p.discount}%)`;
+      })
+      .join(' • ');
+
+    return `📍 <b>Best at: ${bestStore || 'Best Pod'}</b> <i>(Also: ${othersText})</i>\n`;
+  }
+
+  return `📍 <b>${bestStore}</b>\n`;
+}
+
 function formatCompactItem(deal, index = null) {
   const directUrl = deal.itemLink || deal.searchLink || `https://www.swiggy.com/instamart/search?custom_back=true&query=${encodeURIComponent(deal.name)}`;
   const safeUrl = directUrl.replace(/"/g, '%22');
   const num = index !== null ? `${index}. ` : '• ';
+  const locationLine = formatLocationLine(deal);
 
   return (
 `${num}<b>${escapeHtml(deal.name)}</b>
 MRP: ₹${deal.mrp} | Price: ₹${deal.price} | <b>${deal.discount}% OFF</b>
-<a href="${safeUrl}">Click here</a>`
+${locationLine}<a href="${safeUrl}">Click here</a>`
   );
 }
 
@@ -76,17 +105,17 @@ async function sendBatchAlerts(bot, chatId, deals, options = {}) {
   if (!deals || !deals.length) return;
   console.log(`[Notifier] Sending ${deals.length} deals in consolidated message(s) to chat ${chatId}…`);
 
-  // Small random stagger so parallel pod runners finishing together don't spike Telegram API
-  const initialStaggerMs = Math.floor(Math.random() * 2500);
-  if (initialStaggerMs > 0) {
-    await sleep(initialStaggerMs);
+  let locationTag = '';
+  if (options.crossPod) {
+    const countLabel = options.podCount ? `All ${options.podCount} Pods` : 'All Pods';
+    locationTag = `📍 ${countLabel} • `;
+  } else if (options.storeName) {
+    locationTag = `📍 ${escapeHtml(options.storeName)} • `;
   }
 
-  const storeTag = options.storeName ? `📍 ${escapeHtml(options.storeName)} • ` : '';
-  const timeTag = options.timeString ? ` • ${options.timeString}` : '';
-  const headerTag = options.workerInfo
-    ? `<b>[${storeTag}${options.workerInfo} • ${deals.length} Found${timeTag}]</b>\n\n`
-    : `<b>[${storeTag}Instamart Deals • ${deals.length} Found${timeTag}]</b>\n\n`;
+  const timeTag = options.timeString ? ` • ${escapeHtml(options.timeString)}` : '';
+  const workerLabel = options.workerInfo ? escapeHtml(options.workerInfo) : 'Instamart Deals';
+  const headerTag = `<b>[${locationTag}${workerLabel} • ${deals.length} Found${timeTag}]</b>\n\n`;
 
   const messages = [];
   let currentMsg = headerTag;
