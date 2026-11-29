@@ -163,41 +163,14 @@ function getIstClock() {
   };
 }
 
-async function syncToHourMark(skip = false, targetBufferSecs = 30) {
+async function syncToHourMark(skip = false) {
+  const { hours, minutes: mins, seconds: secs } = getIstClock();
+  const stamp = `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')} IST`;
   if (skip) {
-    console.log('[Sync] Synchronization skipped via --skip-sync.');
+    console.log(`[Sync] Running immediately at ${stamp} (--skip-sync).`);
     return;
   }
-
-  const { hours, minutes: mins, seconds: secs, ms } = getIstClock();
-
-  const isGitHubScheduled = process.env.GITHUB_EVENT_NAME === 'schedule';
-  if (isGitHubScheduled) {
-    const delayMins = (mins >= 30) ? (mins - 30) : mins;
-    if (delayMins > 25) {
-      console.warn(`[Sync] ⚠️ GitHub Actions runner queue was delayed by ~${delayMins}m past the target slot (:01/:31).`);
-      console.warn(`[Sync] Aborting stale scheduled run to avoid sending outdated deals.`);
-      process.exit(0);
-    }
-  }
-
-  if (mins >= 55 && mins <= 59) {
-    const minsLeft = 60 - mins;
-    const msToWait = (minsLeft * 60 * 1000) - (secs * 1000) - ms + (targetBufferSecs * 1000);
-    if (msToWait > 0 && msToWait <= 6 * 60 * 1000) {
-      console.log(`[Sync] Waiting ${(msToWait / 1000).toFixed(1)}s until :00:${String(targetBufferSecs).padStart(2, '0')} IST...`);
-      await sleep(msToWait);
-    }
-  } else if (mins >= 25 && mins <= 29) {
-    const minsLeft = 30 - mins;
-    const msToWait = (minsLeft * 60 * 1000) - (secs * 1000) - ms + (targetBufferSecs * 1000);
-    if (msToWait > 0 && msToWait <= 6 * 60 * 1000) {
-      console.log(`[Sync] Waiting ${(msToWait / 1000).toFixed(1)}s until :30:${String(targetBufferSecs).padStart(2, '0')} IST...`);
-      await sleep(msToWait);
-    }
-  } else {
-    console.log(`[Sync] Running immediately at ${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')} IST.`);
-  }
+  console.log(`[Sync] Running immediately at ${stamp} (off-peak schedule, no stale-delay abort).`);
 }
 
 function getCampaignSettings(campaignKey, campaigns, userDiscounts) {
@@ -534,11 +507,11 @@ async function main() {
   await syncToHourMark(skipSync);
 
   const { hours: istHours, minutes: istMinutes } = getIstClock();
-  const isWithinHours = (istHours >= 9 && istHours <= 23) || (istHours === 0 && istMinutes <= 15);
+  const isWithinHours = (istHours >= 9 && istHours <= 23) || (istHours === 0 && istMinutes <= 35);
   const isGitHubScheduled = process.env.GITHUB_EVENT_NAME === 'schedule';
 
   if (isGitHubScheduled && !isWithinHours) {
-    console.log(`[CronRunner] Outside active operating window (9:01 AM - 12:01 AM IST). Exiting.`);
+    console.log(`[CronRunner] Outside active operating window (9:00 AM - 12:35 AM IST). Exiting.`);
     process.exit(0);
   }
 
