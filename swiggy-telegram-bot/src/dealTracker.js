@@ -5,8 +5,17 @@ try {
   config = require('../config.json');
 } catch (e) {}
 
-function getCacheFilePath(campaignKey = 'default') {
-  return path.join(__dirname, '..', 'data', `deals_cache_${campaignKey}.json`);
+function sanitizeKeyPart(val) {
+  return String(val || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+}
+
+function getCacheFilePath(campaignKey = 'default', storeId = '') {
+  const cleanCampaign = sanitizeKeyPart(campaignKey) || 'default';
+  const cleanStore = sanitizeKeyPart(storeId);
+  const fileName = cleanStore
+    ? `deals_cache_${cleanCampaign}_${cleanStore}.json`
+    : `deals_cache_${cleanCampaign}.json`;
+  return path.join(__dirname, '..', 'data', fileName);
 }
 
 function ensureDataDir(filePath) {
@@ -16,34 +25,68 @@ function ensureDataDir(filePath) {
   }
 }
 
-function loadCache(campaignKey = 'default') {
-  const filePath = getCacheFilePath(campaignKey);
-  ensureDataDir(filePath);
-  try {
-    if (fs.existsSync(filePath)) {
-      const content = fs.readFileSync(filePath, 'utf8');
-      return JSON.parse(content);
-    }
-  } catch (e) {
-    console.warn(`[DealTracker] Could not load cache for ${campaignKey}, starting fresh:`, e.message);
-  }
+function createEmptyCache() {
   return {
     lastDate: null,
     lastRunId: null,
     lastRunHour: null,
     lastCycleId: null,
     items: {},
-    lastRuns: {}
+    lastRuns: {},
+    storeCycles: {}
   };
 }
 
-function saveCache(cache, campaignKey = 'default') {
-  const filePath = getCacheFilePath(campaignKey);
+function loadCache(campaignKey = 'default', storeId = '') {
+  const filePath = getCacheFilePath(campaignKey, storeId);
+  ensureDataDir(filePath);
+  try {
+    if (fs.existsSync(filePath)) {
+      const content = fs.readFileSync(filePath, 'utf8');
+      return JSON.parse(content);
+    }
+
+    // One-time fallback to legacy shared cache file if per-store file does not exist yet
+    if (storeId) {
+      const legacyPath = getCacheFilePath(campaignKey, '');
+      if (fs.existsSync(legacyPath)) {
+        const legacy = JSON.parse(fs.readFileSync(legacyPath, 'utf8'));
+        const cleanStore = sanitizeKeyPart(storeId);
+        const storePrefix = `${cleanStore}::`;
+        const filteredItems = {};
+        for (const [k, v] of Object.entries(legacy.items || {})) {
+          if (k.startsWith(storePrefix) || String(v.storeId || '') === cleanStore) {
+            filteredItems[k] = v;
+          }
+        }
+        return {
+          ...createEmptyCache(),
+          lastDate: legacy.lastDate || null,
+          lastRunId: legacy.lastRunId || null,
+          lastRunHour: legacy.lastRunHour ?? null,
+          lastCycleId: legacy.lastCycleId || null,
+          lastDailyCycleId: legacy.lastDailyCycleId || null,
+          lastWeeklyCycleId: legacy.lastWeeklyCycleId || null,
+          items: filteredItems,
+          storeCycles: legacy.storeCycles?.[cleanStore]
+            ? { [cleanStore]: legacy.storeCycles[cleanStore] }
+            : {}
+        };
+      }
+    }
+  } catch (e) {
+    console.warn(`[DealTracker] Could not load cache for ${campaignKey} (${storeId || 'shared'}), starting fresh:`, e.message);
+  }
+  return createEmptyCache();
+}
+
+function saveCache(cache, campaignKey = 'default', storeId = '') {
+  const filePath = getCacheFilePath(campaignKey, storeId);
   ensureDataDir(filePath);
   try {
     fs.writeFileSync(filePath, JSON.stringify(cache, null, 2), 'utf8');
   } catch (e) {
-    console.error(`[DealTracker] Error saving cache for ${campaignKey}:`, e.message);
+    console.error(`[DealTracker] Error saving cache for ${campaignKey} (${storeId || 'shared'}):`, e.message);
   }
 }
 
@@ -287,13 +330,13 @@ function getBrandMaxPriceMatch(item, brandMaxPrices = {}) {
 }
 
 function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', options = {}) {
-  const cache = loadCache(campaignKey);
+  const storeId = options.storeId ? String(options.storeId).trim() : '';
+  const storeName = options.storeName || '';
+  const cache = loadCache(campaignKey, storeId);
   const alertList = [];
   const refreshCycle = options.refreshCycle || 'daily';
   const resetDay = options.weeklyResetDay !== undefined ? options.weeklyResetDay : 1;
   const weeklyCategories = options.weeklyCategories || [];
-  const storeId = options.storeId ? String(options.storeId).trim() : '';
-  const storeName = options.storeName || '';
   const storePrefix = storeId ? `${storeId}::` : '';
 
   const { dateStr, hour, runId, cycleId, dailyCycleId, weeklyCycleId, now } = getIstContext(
@@ -303,7 +346,6 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     resetDay
   );
 
-  // Track cycle rollovers per store so Store 2 doesn't lose its morning reset after Store 1 runs
   const storeCycleKey = storeId || 'default';
   cache.storeCycles = cache.storeCycles || {};
   const sCycle = cache.storeCycles[storeCycleKey] || {
@@ -552,6 +594,7 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     lastWeeklyCycleId: weeklyCycleId
   };
 
+  cache.lastRuns = cache.lastRuns || {};
   cache.lastRuns[`${runId}-${storeCycleKey}`] = {
     timestamp: now,
     storeId: storeId || null,
@@ -579,12 +622,12 @@ function findAlertWorthyDeals(items, minDiscount = 70, campaignKey = 'default', 
     }
   }
 
-  saveCache(cache, campaignKey);
+  saveCache(cache, campaignKey, storeId);
   return alertList;
 }
 
-function getCachedDeals(campaignKey = 'default', minDiscount = 0) {
-  const cache = loadCache(campaignKey);
+function getCachedDeals(campaignKey = 'default', minDiscount = 0, storeId = '') {
+  const cache = loadCache(campaignKey, storeId);
   const result = [];
   for (const [key, val] of Object.entries(cache.items || {})) {
     if (val.discount >= minDiscount) {
