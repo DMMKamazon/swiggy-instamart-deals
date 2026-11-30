@@ -40,11 +40,13 @@ function formatCompactItem(deal, index = null) {
   const directUrl = deal.itemLink || deal.searchLink || `https://www.swiggy.com/instamart/search?custom_back=true&query=${encodeURIComponent(deal.name)}`;
   const safeUrl = directUrl.replace(/"/g, '%22');
   const num = index !== null ? `${index}. ` : '• ';
+  const packText = String(deal.pack || '').trim();
+  const qtyLine = packText ? `📦 Qty: <b>${escapeHtml(packText)}</b>\n` : '';
   const locationLine = formatLocationLine(deal);
 
   return (
 `${num}<b>${escapeHtml(deal.name)}</b>
-MRP: ₹${deal.mrp} | Price: ₹${deal.price} | <b>${deal.discount}% OFF</b>
+${qtyLine}MRP: ₹${deal.mrp} | Price: ₹${deal.price} | <b>${deal.discount}% OFF</b>
 ${locationLine}<a href="${safeUrl}">Click here</a>`
   );
 }
